@@ -189,13 +189,14 @@ FLAG-OR-NAME is used in error messages."
     result))
 
 (defun clime--try-consume-option (tok argv i len values option-parsing
-                                      current-node root path)
+                                      current-node root path display-path)
   "Try to consume TOK as a known option from ARGV at index I.
 Handles `--', `--help'/`-h', `--flag=value', and single known flags.
 Returns (VALUES I OPTION-PARSING) if consumed, or nil if TOK is not
 a recognized option.  Signals `clime-help-requested' for help flags.
 LEN is the length of ARGV.  CURRENT-NODE and ROOT define option scope.
-PATH is the command path for help signals."
+PATH is the canonical command path and DISPLAY-PATH its inline-free
+spelling; help signals carry both."
   (cond
    ;; -- disables option parsing
    ((and option-parsing (string= tok "--"))
@@ -203,7 +204,10 @@ PATH is the command path for help signals."
    ;; --help / -h triggers help
    ((and option-parsing (or (string= tok "--help") (string= tok "-h")))
     (signal 'clime-help-requested
-            (list :node current-node :path path)))
+            (list :node current-node
+                  :path path
+                  :display-path (clime--help-display-path
+                                 current-node display-path))))
    ;; --flag=value syntax with known option
    ((and option-parsing
          (clime--option-like-p tok)
@@ -580,11 +584,38 @@ of its required options are absent from VALUES."
   (when-let ((errors (clime--find-unsatisfied-requires nodes values)))
     (signal 'clime-usage-error (list (car errors)))))
 
-(defun clime--help-display-path (node fallback-path)
-  "Return NODE's help display path, or FALLBACK-PATH when none is set."
+(defun clime--inline-free-target-path (node target-path)
+  "Return alias TARGET-PATH without its inline group names.
+Resolve TARGET-PATH from the root of NODE's tree the way alias targets
+resolve (through inline groups), keeping only non-inline names.  Return
+TARGET-PATH unchanged if any step does not resolve."
+  (let ((group node)
+        (names '())
+        (resolved t))
+    (while (clime-node-parent group)
+      (setq group (clime-node-parent group)))
+    (dolist (step target-path)
+      (let ((found (and resolved
+                        (clime-group-p group)
+                        (clime-group-find-child-path group step))))
+        (if (not found)
+            (setq resolved nil)
+          (dolist (found-node found)
+            (unless (clime-node-inline found-node)
+              (push (clime-node-name found-node) names)))
+          (setq group (car (last found))))))
+    (if resolved (nreverse names) target-path)))
+
+(defun clime--help-display-path (node display-path)
+  "Return the help Usage path for NODE given its DISPLAY-PATH.
+DISPLAY-PATH starts with argv0 and omits inline groups: the parser
+accepts their children without them, so they are never mandatory
+syntax.  An alias shows its target's path (`clime-node-help-path')
+instead, with the target's inline groups omitted by the same rule."
   (if-let* ((target-path (clime-node-help-path node)))
-      (cons (car fallback-path) target-path)
-    fallback-path))
+      (cons (car display-path)
+            (clime--inline-free-target-path node target-path))
+    display-path))
 
 ;;; ─── Main Parse Function ────────────────────────────────────────────────
 
@@ -640,6 +671,7 @@ This enables a setup hook to run between passes."
           ;; Look ahead: resolve remaining tokens as subcommand path
           (let ((help-node current-node)
                 (help-path (copy-sequence path))
+                (help-display (copy-sequence display-path))
                 (j (1+ i)))
             (while (< j len)
               (let* ((next (nth j argv))
@@ -657,14 +689,17 @@ This enables a setup hook to run between passes."
                     (progn
                       (dolist (node found)
                         (setq help-node node)
-                        (setq help-path (append help-path (list (clime-node-name node)))))
+                        (setq help-path (append help-path (list (clime-node-name node))))
+                        (unless (clime-node-inline node)
+                          (setq help-display
+                                (append help-display (list (clime-node-name node))))))
                       (cl-incf j)))
                  (t (setq j len)))))  ;; stop on non-command token
             (signal 'clime-help-requested
                     (list :node help-node
                           :path help-path
                           :display-path (clime--help-display-path
-                                         help-node help-path)))))
+                                         help-node help-display)))))
 
          ((and option-parsing
                (string= token "--version")
@@ -690,7 +725,7 @@ This enables a setup hook to run between passes."
               (let* ((tok (nth i argv))
                      (consumed (clime--try-consume-option
                                 tok argv i len values option-parsing
-                                current-node root path)))
+                                current-node root path display-path)))
                 (if consumed
                     (setq values (nth 0 consumed)
                           i (nth 1 consumed)
@@ -713,7 +748,7 @@ This enables a setup hook to run between passes."
          ((and option-parsing (clime--option-like-p token))
           (let ((consumed (clime--try-consume-option
                            token argv i len values option-parsing
-                           current-node root path)))
+                           current-node root path display-path)))
             (if consumed
                 (setq values (nth 0 consumed)
                       i (nth 1 consumed)
@@ -772,7 +807,7 @@ This enables a setup hook to run between passes."
               (list :node current-node
                     :path path
                     :display-path (clime--help-display-path
-                                   current-node path))))
+                                   current-node display-path))))
 
     ;; If we're still at root with children and no subcommand was given
     (when (and (clime-app-p current-node)
@@ -783,7 +818,7 @@ This enables a setup hook to run between passes."
               (list :node current-node
                     :path path
                     :display-path (clime--help-display-path
-                                   current-node path))))
+                                   current-node display-path))))
 
     ;; Build pass-1 result (derive params from values map)
     (let ((result (clime-parse-result--create

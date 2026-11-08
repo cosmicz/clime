@@ -809,40 +809,76 @@ from the orchestrator."
                 lines))))
     (nreverse lines)))
 
+(defun clime-invoke--render-child-row (entry key-map dimmed)
+  "Render child ENTRY (NAME . NODE) as a menu row, or nil if it has no key.
+KEY-MAP and DIMMED are passed through from the orchestrator."
+  (let* ((name (car entry))
+         (child (cdr entry))
+         (key (car (cl-find-if
+                    (lambda (e)
+                      (and (eq (cadr e) :child)
+                           (equal (caddr e) name)))
+                    key-map)))
+         (help (or (clime-node-help child) name))
+         (ann (concat
+               (if (clime-node-hidden child)
+                   (concat " " (propertize "(hidden)"
+                                           'face 'clime-invoke-hidden))
+                 "")
+               (if (clime-node-deprecated child)
+                   (concat " " (propertize "(deprecated)"
+                                           'face 'warning))
+                 ""))))
+    (when key
+      (format " %s %s%s"
+              (propertize (format "%3s" key)
+                          'face (if dimmed 'clime-invoke-dimmed
+                                  'clime-invoke-command-key))
+              help ann))))
+
+(defun clime-invoke--child-category-items (node children)
+  "Return help-style (CATEGORY-PATH :command ENTRY nil) items for CHILDREN.
+CHILDREN is the (NAME . NODE) alist from `clime-invoke--visible-children'
+of NODE.  The category path is CLI help's: the categories of the inline
+groups between NODE and the child, then the child's own `:category'."
+  (mapcar (lambda (entry)
+            (let* ((child (cdr entry))
+                   (path (clime-help--category-path (clime-node-parent child)
+                                                    node))
+                   (own (clime-node-category child)))
+              (list (if own (append path (list own)) path)
+                    :command entry nil)))
+          children))
+
 (defun clime-invoke--render-children (node key-map dimmed)
   "Render child commands of NODE into a list of propertized lines.
-KEY-MAP and DIMMED are passed through from the orchestrator."
-  (let ((lines '())
-        (children (clime-invoke--visible-children node)))
-    (when children
-      (push (propertize "Commands" 'face (if dimmed 'clime-invoke-dimmed
-                                             'clime-invoke-heading))
+Children are grouped under their `:category' headings exactly as CLI help
+groups them (`clime-help--partition-items'); uncategorized children fall
+under \"Commands\".  Headings are presentation only: keys come from
+KEY-MAP, which is built from the ungrouped child order.  KEY-MAP and
+DIMMED are passed through from the orchestrator."
+  (let* ((children (clime-invoke--visible-children node))
+         (heading-face (if dimmed 'clime-invoke-dimmed 'clime-invoke-heading))
+         (sections (clime-help--partition-items
+                    (clime-invoke--child-category-items node children)))
+         (lines '()))
+    (dolist (section sections)
+      (when lines (push "" lines))
+      (push (propertize (if (eq (car section) :commands)
+                            "Commands"
+                          (car section))
+                        'face heading-face)
             lines)
-      (dolist (entry children)
-        (let* ((name (car entry))
-               (child (cdr entry))
-               (key (car (cl-find-if
-                          (lambda (e)
-                            (and (eq (cadr e) :child)
-                                 (equal (caddr e) name)))
-                          key-map)))
-               (help (or (clime-node-help child) name))
-               (ann (concat
-                     (if (clime-node-hidden child)
-                         (concat " " (propertize "(hidden)"
-                                                 'face 'clime-invoke-hidden))
-                       "")
-                     (if (clime-node-deprecated child)
-                         (concat " " (propertize "(deprecated)"
-                                                 'face 'warning))
-                       ""))))
-          (when key
-            (push (format " %s %s%s"
-                          (propertize (format "%3s" key)
-                                      'face (if dimmed 'clime-invoke-dimmed
-                                              'clime-invoke-command-key))
-                          help ann)
-                  lines)))))
+      (dolist (sub (cdr section))
+        (let ((sub-key (car sub))
+              (entries (nth 3 sub)))
+          (when sub-key
+            (push "" lines)
+            (push (concat "  " (propertize sub-key 'face heading-face)) lines))
+          (dolist (entry entries)
+            (when-let ((line (clime-invoke--render-child-row
+                              entry key-map dimmed)))
+              (push (if sub-key (concat "  " line) line) lines))))))
     (nreverse lines)))
 
 (defun clime-invoke--render-actions (node at-root dimmed)
@@ -1239,11 +1275,20 @@ Unlike cycling, this prompts the user for an explicit value."
 ;;;
 
 (defun clime-invoke--run-handler (app node path)
-  "Run NODE's handler using `clime-invoke--values', returning (EXIT-CODE . OUTPUT).
-APP is the root app.  PATH is the command path list.
-Delegates to `clime-run-from-values' for the finalize → execute pipeline."
+  "Run NODE's handler using `clime-invoke--values' and return the canonical result.
+APP is the root app.  PATH is the command path list.  Delegates to
+`clime-run-result-from-values'; the result's body is the captured output."
   (let ((clime--invocation-surface 'invoke))
-    (clime-run-from-values app node path clime-invoke--values)))
+    (clime-run-result-from-values app node path clime-invoke--values)))
+
+(defun clime-invoke--result-plist (result)
+  "Return the programmatic invoke keys derived from canonical RESULT.
+RESULT may be nil when no handler ran."
+  (list :result result
+        :outcome (and result (clime-dispatch-response-outcome result))
+        :value (and result (clime-dispatch-response-value result))
+        :value-p (and result (clime-dispatch-response-value-p result))
+        :error (and result (clime-dispatch-response-error result))))
 
 ;;; ─── Output Display ─────────────────────────────────────────────────
 
@@ -1297,12 +1342,14 @@ Returns the full key string (e.g. \"- v\") or nil on timeout or quit."
   "Run the menu event loop for NODE.
 APP is the root app.  PATH is the current command path.
 AT-ROOT non-nil means this is the entry-point node.
-Returns (LAST-OUTPUT QUIT-ALL) where LAST-OUTPUT is
-\(EXIT-CODE . STRING) or nil, and QUIT-ALL non-nil means ESC was pressed."
+Returns (LAST-OUTPUT QUIT-ALL LAST-RESULT) where LAST-OUTPUT is
+\(EXIT-CODE . STRING) or nil, QUIT-ALL non-nil means ESC was pressed, and
+LAST-RESULT is the canonical result behind LAST-OUTPUT, or nil."
   (let ((buf (get-buffer-create clime-invoke--buffer-name))
         (key-map (clime-invoke--build-key-map node))
         (error-msg nil)
         (last-output nil)
+        (last-result nil)
         (validation-result nil)
         (quit-all nil)
         (running t))
@@ -1385,23 +1432,28 @@ Returns (LAST-OUTPUT QUIT-ALL) where LAST-OUTPUT is
                      (when-let ((child-output (car child-result)))
                        ;; Propagate: close parent loop too, show output
                        (setq last-output child-output
+                             last-result (nth 2 child-result)
                              running nil)))))
                 (:run
-                 (let* ((run-result (clime-invoke--run-handler app node path))
-                        (exit-code (car run-result))
-                        (cmd-output (cdr run-result)))
-                   (if (zerop exit-code)
+                 (let* ((result (clime-invoke--run-handler app node path))
+                        (exit-code (clime-result-exit-code result))
+                        (cmd-output (clime-dispatch-response-body result)))
+                   (if (memq (clime-dispatch-response-outcome result)
+                             clime-dispatch-success-outcomes)
                        (setq running nil
-                             last-output (cons exit-code cmd-output))
+                             last-output (cons exit-code cmd-output)
+                             last-result result)
                      (setq error-msg
-                           (format "Exit %d: %s"
-                                   exit-code (string-trim cmd-output))))))
+                           (format "%s: %s"
+                                   (clime-dispatch-response-outcome result)
+                                   (or (clime-dispatch-response-error-message result)
+                                       (string-trim cmd-output)))))))
                 (_
                  (setq error-msg (format "Unknown action: %s" (car action)))))))))))
     ;; Re-display parent after returning from child
     (when (buffer-live-p buf)
       (display-buffer buf clime-invoke-display-buffer-action))
-    (list last-output quit-all)))
+    (list last-output quit-all last-result)))
 
 ;;; ─── Public API ─────────────────────────────────────────────────────
 
@@ -1426,10 +1478,14 @@ params needed prompting, confirms via `y-or-n-p'.  The symbol
 `no-confirm' skips the `y-or-n-p' confirmation and runs the
 handler directly.
 
-Return a plist (:params PLIST :exit EXIT :output OUTPUT) where:
+Return a plist (:params PLIST :exit EXIT :output OUTPUT :result RESULT
+:outcome OUTCOME :value VALUE :value-p VALUE-P :error ERROR) where:
   :params  — final parameter values
   :exit    — handler exit code (integer), or nil if user quit
-  :output  — handler output (string), or nil if user quit"
+  :output  — handler output (string), or nil if user quit
+  :result  — the canonical `clime-dispatch-response', or nil if no handler ran
+  :outcome, :value, :value-p, :error — derived from :result; :value-p
+             distinguishes an absent value from a nil one"
   (interactive (list nil))
   (clime-invoke--refresh-registry)
   (when app
@@ -1512,21 +1568,23 @@ Return a plist (:params PLIST :exit EXIT :output OUTPUT) where:
                                         (or nav-path
                                             (list (clime-node-name node))))
                                   " "))))
-                    (let* ((run-result
+                    (let* ((result
                             (clime-invoke--run-handler
                              tree node (or nav-path '())))
-                           (exit (car run-result))
-                           (output (cdr run-result)))
+                           (exit (clime-result-exit-code result))
+                           (output (clime-dispatch-response-body result)))
                       (setq immediate-result
-                            (list :params (clime-values-plist
-                                           clime-invoke--values)
-                                  :exit exit :output output))
+                            (append (list :params (clime-values-plist
+                                                   clime-invoke--values)
+                                          :exit exit :output output)
+                                    (clime-invoke--result-plist result)))
                       (clime-invoke--display-output output exit display))
                   ;; y-or-n-p declined
                   (setq immediate-result
-                        (list :params (clime-values-plist
-                                       clime-invoke--values)
-                              :exit nil :output nil))))))
+                        (append (list :params (clime-values-plist
+                                               clime-invoke--values)
+                                      :exit nil :output nil)
+                                (clime-invoke--result-plist nil)))))))
           ;; Clean up ask-phase buffer when not entering the loop
           (when (and ask-buf (or immediate-result (not ask-completed)))
             (when-let ((win (get-buffer-window ask-buf)))
@@ -1538,8 +1596,9 @@ Return a plist (:params PLIST :exit EXIT :output OUTPUT) where:
            (immediate-result immediate-result)
            ;; Ask phase quit (C-g)
            ((not ask-completed)
-            (list :params (clime-values-plist clime-invoke--values)
-                  :exit nil :output nil))
+            (append (list :params (clime-values-plist clime-invoke--values)
+                          :exit nil :output nil)
+                    (clime-invoke--result-plist nil)))
            ;; Normal: enter the menu loop
            (t
             (let ((clime-invoke--show-mode 'normal)
@@ -1558,10 +1617,11 @@ Return a plist (:params PLIST :exit EXIT :output OUTPUT) where:
                 (when last-output
                   (clime-invoke--display-output
                    (cdr last-output) (car last-output) display))
-                (list :params (clime-values-plist clime-invoke--values)
-                      :exit (and last-output (car last-output))
-                      :output (and last-output
-                                   (cdr last-output))))))))))))
+                (append (list :params (clime-values-plist clime-invoke--values)
+                              :exit (and last-output (car last-output))
+                              :output (and last-output
+                                           (cdr last-output)))
+                        (clime-invoke--result-plist (nth 2 loop-result))))))))))))
 
 
 ;;;###autoload

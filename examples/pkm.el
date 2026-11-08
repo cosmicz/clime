@@ -118,7 +118,7 @@ Environment: PKM_REGISTRY, PKM_RUNNER (see individual options)."
 
   ;; [4] Output format — explicit clime-output-format with --json flag
   (clime-output-format json ("--json")
-    :help "Output as JSON")
+    :help "Output an ok/data/error JSON envelope")
 
   ;; [21] Negatable flag — --color / --no-color with ternary state
   (clime-opt color ("--color") :negatable :default t
@@ -254,7 +254,7 @@ Environment: PKM_REGISTRY, PKM_RUNNER (see individual options)."
                :help "Arguments passed to the script")
 
     ;; [28] Member type with env — string enum
-    (clime-opt runner ("--runner") :env "PKM_RUNNER"
+    (clime-opt runner ("--runner") :env "RUNNER"
                :help "Script runner to use"
                :type '(member "sh" "bash" "zsh" "node" "python"))
 

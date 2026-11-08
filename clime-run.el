@@ -23,18 +23,21 @@
 
 ;;; ─── Invocation Surface / Error Capture ────────────────────────────────
 
+(defvar clime-run--launcher-timeout nil
+  "Non-nil in a process started by a generated v3+ batch launcher.
+Written by a launcher pre-eval, never inherited through the environment.
+This capability marker controls launcher help; it is not authorization or
+proof that a timeout was selected.")
+
+(defvar clime-run--batch-launcher-help nil
+  "Whether the current batch entry may display generated-launcher help.
+Request and client entry points clear it even in a v3-launched host.")
+
 (defvar clime--invocation-surface nil
   "Entry surface for the current invocation, bound by the entry points.
 `clime-run' uses `cli' directly; `clime-run-from-values' reads this var,
 defaulting to `run-from-values'.  Bound to `serve' by serve dispatch and
 to `invoke' by the interactive runner.")
-
-(defvar clime-run--last-error nil
-  "Internal: (TYPE . MESSAGE) of the most recent handler runtime error.
-Set by `clime-run--execute' when a handler signals (and `debug-on-error'
-is nil), consumed by the invocation-event firing in `clime-run' and
-`clime-run-from-values' to populate `runtime-error' events.  Reset to nil
-at the start of every `clime-run--execute'.")
 
 (defvar clime-run--invocation-event-finalizer nil
   "Internal adapter callback for finalized invocation events.
@@ -140,58 +143,303 @@ The record intentionally has no path because it is emitted before parsing."
         (princ (clime-format-version node))
       (princ (clime-format-help node path)))))
 
+;;; ─── Result Classification and CLI Projection ────────────────────────
+
+(defun clime-result-exit-code (result)
+  "Return the native CLI exit code projected from RESULT's outcome.
+Success outcomes exit 0, usage errors 2 and every other failure class 1.
+Only the outcome is read; the response's exit-code hint is not honoured."
+  (pcase (clime-dispatch-response-outcome result)
+    ((or 'completed 'help 'version 'no-handler) 0)
+    ('usage-error 2)
+    (_ 1)))
+
+(defconst clime-run--command-error-outcomes
+  '((clime-not-found . not-found)
+    (clime-rejected . rejected)
+    (clime-indeterminate . indeterminate))
+  "Outcome for each `clime-command-error' condition, most specific first.")
+
+(defun clime-run--invalid-error (reason message)
+  "Return a fail-closed `clime-result-invalid' error for REASON and MESSAGE."
+  (cons 'runtime-error
+        (list :type 'clime-result-invalid :reason reason :message message)))
+
+(defun clime-run--command-error (type outcome data)
+  "Classify `clime-command-error' TYPE with signal DATA into OUTCOME.
+DATA is (MESSAGE . PLIST) with optional :reason and :details.  Malformed
+data is a handler bug and fails closed as `clime-result-invalid'."
+  (let ((message (car-safe data))
+        (plist (cdr-safe data)))
+    (cond
+     ((not (stringp message))
+      (clime-run--invalid-error
+       type (format "%s: signal message must be a string, got %S" type message)))
+     ((not (and (listp plist) (cl-evenp (length plist))
+                (cl-loop for (key _val) on plist by #'cddr always (keywordp key))))
+      (clime-run--invalid-error type (format "%s: signal data must be (MESSAGE . PLIST)" type)))
+     ((not (symbolp (plist-get plist :reason)))
+      (clime-run--invalid-error type (format "%s: :reason must be a symbol" type)))
+     ((and (plist-member plist :details)
+           (clime-dispatch--wire-data-violation (plist-get plist :details)))
+      (clime-run--invalid-error
+       type (format "%s: :details must be plain data (%s)" type
+                    (clime-dispatch--wire-data-violation (plist-get plist :details)))))
+     (t
+      (cons outcome
+            (append (list :type type
+                          :reason (or (plist-get plist :reason) type)
+                          :message message)
+                    (and (plist-member plist :details)
+                         (list :details (plist-get plist :details)))))))))
+
+(defun clime-run--usage-error (data)
+  "Classify `clime-usage-error' signal DATA into (OUTCOME . TYPED-ERROR).
+DATA is (MESSAGE . PLIST); besides the rendering keys :path and :params the
+plist may carry :reason and :details, as command errors do."
+  (let* ((plist (and (consp data) (listp (cdr data)) (cl-evenp (length (cdr data)))
+                     (cdr data)))
+         (reason (plist-get plist :reason))
+         (details-p (plist-member plist :details)))
+    (if (and details-p (clime-dispatch--wire-data-violation (plist-get plist :details)))
+        (clime-run--invalid-error
+         'clime-usage-error
+         (format "clime-usage-error: :details must be plain data (%s)"
+                 (clime-dispatch--wire-data-violation (plist-get plist :details))))
+      (cons 'usage-error
+            (append (list :type 'clime-usage-error
+                          :reason (if (and reason (symbolp reason)) reason 'clime-usage-error)
+                          :message (format "%s" (car-safe data)))
+                    (and details-p (list :details (plist-get plist :details))))))))
+
+(defun clime-run--error-from-condition (err)
+  "Classify condition ERR into (OUTCOME . TYPED-ERROR).
+This is the single classifier shared by every runner."
+  (let* ((type (car err))
+         (conditions (get type 'error-conditions)))
+    (cond
+     ((memq 'clime-usage-error conditions)
+      (clime-run--usage-error (cdr err)))
+     ((memq 'clime-command-error conditions)
+      (let ((outcome (cdr (cl-find-if (lambda (entry) (memq (car entry) conditions))
+                                      clime-run--command-error-outcomes))))
+        (if outcome
+            (clime-run--command-error type outcome (cdr err))
+          (cons 'runtime-error
+                (list :type type :reason type :message (error-message-string err))))))
+     (t
+      (cons 'runtime-error
+            (list :type type :reason type :message (error-message-string err)))))))
+
+(defun clime-run--condition-result (err)
+  "Return the canonical result for condition ERR."
+  (let ((failure (clime-run--error-from-condition err)))
+    (clime-make-dispatch-response :outcome (car failure) :error (cdr failure))))
+
+(defun clime-run--render-boundary-error (result legacy-renderer)
+  "Render canonical error RESULT once, then return it.
+LEGACY-RENDERER retains the custom or text callback's existing behavior."
+  (if (clime-out--default-buffered-p clime-out--active-format)
+      (let (clime-out--items clime-out--errors)
+        (clime-out--flush nil nil result))
+    (funcall legacy-renderer (clime-dispatch-response-error-message result)))
+  result)
+
+(defun clime-run--render-help-result (data)
+  "Render help/version DATA through the selected output boundary.
+Return its canonical result; default buffered data contains the old text."
+  (let ((result (clime-make-dispatch-response
+                 :outcome (if (plist-get data :version) 'version 'help))))
+    (if (clime-out--default-buffered-p clime-out--active-format)
+        (let (clime-out--items clime-out--errors)
+          (clime-out--flush nil (with-output-to-string (clime--print-help data)) result))
+      (clime--print-help data))
+    result))
+
 ;;; ─── Handler Execution ────────────────────────────────────────────────
 
+(defun clime-run--render-handler-error (fmt streaming message)
+  "Render handler failure MESSAGE through FMT, as a signalled error would be."
+  (if streaming
+      (funcall (clime-output-format-error-handler fmt) message)
+    (push message clime-out--errors)))
+
+(defun clime-run--revalidate (response)
+  "Return RESPONSE rebuilt through the validated constructor.
+A record made with the raw constructor is held to the same rules.  A failure
+record must already carry a typed error: the constructor's body
+normalization exists for adapter-built responses and must not make a raw
+handler record legitimate on the strength of its body text alone."
+  (when (and (not (memq (clime-dispatch-response-outcome response)
+                        clime-dispatch-success-outcomes))
+             (null (clime-dispatch-response-error response))
+             (null (clime-dispatch-response-error-type response))
+             (null (clime-dispatch-response-error-message response)))
+    (error "a returned %s result carries no typed error"
+           (clime-dispatch-response-outcome response)))
+  (apply #'clime-make-dispatch-response
+         :outcome (clime-dispatch-response-outcome response)
+         :error (clime-dispatch-response-error response)
+         :error-type (clime-dispatch-response-error-type response)
+         :error-message (clime-dispatch-response-error-message response)
+         :body (clime-dispatch-response-body response)
+         :format (clime-dispatch-response-format response)
+         :content-type (clime-dispatch-response-content-type response)
+         :metadata (clime-dispatch-response-metadata response)
+         :adapter-data (clime-dispatch-response-adapter-data response)
+         :exit-code (clime-dispatch-response-exit-code response)
+         (and (clime-dispatch-response-value-p response)
+              (list :value (clime-dispatch-response-value response)))))
+
+(defun clime-run--semantic-result (response &optional outcome typed-error)
+  "Return RESPONSE's semantic fields as a fresh result.
+OUTCOME and TYPED-ERROR override the response's own when non-nil."
+  (apply #'clime-make-dispatch-response
+         :outcome (or outcome (clime-dispatch-response-outcome response))
+         :error (if outcome typed-error (clime-dispatch-response-error response))
+         (and (clime-dispatch-response-value-p response)
+              (list :value (clime-dispatch-response-value response)))))
+
+(defun clime-run--accumulated-error-result (value-result)
+  "Return VALUE-RESULT, or runtime-error when `clime-out-error' accumulated.
+Legacy rule: errors reported through `clime-out-error' fail a completed run."
+  (if (and clime-out--errors
+           (eq (clime-dispatch-response-outcome value-result) 'completed))
+      (clime-run--semantic-result
+       value-result 'runtime-error
+       (list :type 'clime-out-error :reason 'clime-out-error
+             :message (format "%s" (car clime-out--errors))))
+    value-result))
+
+(defun clime-run--interpret-return (retval fmt)
+  "Interpret handler return RETVAL under active format FMT.
+Return (RESULT . RENDER) where RENDER is (:value V), (:error MESSAGE) or
+\(:body STRING).  A returned no-value usage error is re-signalled so it
+renders exactly like a signalled one."
+  (if (not (clime-dispatch-response-p retval))
+      (cons (clime-run--accumulated-error-result
+             (clime-make-dispatch-response :outcome 'completed :value retval))
+            (list :value retval))
+    (let* ((checked (condition-case err
+                        (clime-run--revalidate retval)
+                      (error (error-message-string err))))
+           (invalid
+            (lambda (message)
+              (let ((failure (clime-run--invalid-error 'clime-result-invalid message)))
+                (cons (clime-make-dispatch-response :outcome (car failure)
+                                                    :error (cdr failure))
+                      (list :error message))))))
+      (cond
+       ((stringp checked)
+        (funcall invalid (format "clime-result-invalid: %s" checked)))
+       ((clime-dispatch-response-body checked)
+        (let ((own (if (clime-dispatch-response-format checked)
+                       (clime-output-format-name (clime-dispatch-response-format checked))
+                     'text)))
+          (if (or clime-out--items clime-out--errors
+                  (not (eq own (clime-output-format-name fmt))))
+              (funcall invalid
+                       "clime-result-invalid: returned rendered body conflicts with handler output/format")
+            (cons (clime-run--semantic-result checked)
+                  (list :body (clime-dispatch-response-body checked))))))
+       ((or (clime-dispatch-response-adapter-data checked)
+            (clime-dispatch-response-metadata checked)
+            (clime-dispatch-response-format checked)
+            (clime-dispatch-response-content-type checked)
+            (clime-dispatch-response-exit-code checked))
+        (funcall invalid
+                 "clime-result-invalid: a handler result cannot set adapter-owned fields"))
+       ((and (not (memq (clime-dispatch-response-outcome checked)
+                        clime-dispatch-success-outcomes))
+             (not (clime-dispatch-response-value-p checked)))
+        (if (eq (clime-dispatch-response-outcome checked) 'usage-error)
+            ;; Re-signal so it renders exactly like a signalled usage error;
+            ;; the typed reason and details travel in the signal data.
+            (let ((typed-error (clime-dispatch-response-error checked)))
+              (signal 'clime-usage-error
+                      (append (list (plist-get typed-error :message)
+                                    :reason (plist-get typed-error :reason))
+                              (and (plist-member typed-error :details)
+                                   (list :details (plist-get typed-error :details))))))
+          (cons (clime-run--semantic-result checked)
+                (list :error (clime-dispatch-response-error-message checked)))))
+       (t
+        (cons (clime-run--accumulated-error-result (clime-run--semantic-result checked))
+              (list :value (clime-dispatch-response-value checked))))))))
+
 (defun clime-run--execute (handler ctx &optional event)
-  "Call HANDLER with CTX, flushing output and returning exit code.
+  "Call HANDLER with CTX, render its output, and return the canonical result.
 Uses `clime-out--active-format' for output routing.
 Re-signals `clime-usage-error' and `clime-help-requested' to caller.
-Returns integer exit code: 0 success, 1 runtime error.  When EVENT is
-non-nil, annotate it with handler invocation, return, and timing data."
+When EVENT is non-nil, annotate it with handler invocation, return, and
+timing data.  The result's body is left to the caller, which owns capture."
   (let* ((fmt clime-out--active-format)
          (streaming (clime-output-format-streaming fmt))
          (clime-out--items nil)
          (clime-out--errors nil)
          (retval nil)
-         (_t0 (setf (clime-context-start-time ctx) (float-time)))
-         (_reset (setq clime-run--last-error nil))
-         (exit-code nil))
+         (failure nil)
+         (_t0 (setf (clime-context-start-time ctx) (float-time))))
     (when event
       (setf (clime-invocation-event-handler-invoked-p event) t))
     (unwind-protect
         (progn
-          (setq exit-code
-                (condition-case err
-                    (progn
-                      (setq retval (funcall handler ctx))
-                      (when event
-                        (setf (clime-invocation-event-returned-p event) t
-                              (clime-invocation-event-return-value event) retval))
-                      0)
-                  (clime-usage-error
-                   (signal (car err) (cdr err)))
-                  (clime-help-requested
-                   (signal (car err) (cdr err)))
-                  (error
-                   (if debug-on-error
-                       (signal (car err) (cdr err))
-                     (setq clime-run--last-error
-                           (cons (car err) (error-message-string err)))
-                     (if streaming
-                         (funcall (clime-output-format-error-handler fmt)
-                                  (error-message-string err))
-                       (push (error-message-string err) clime-out--errors))
-                     1))))
-          (let ((has-errors (or clime-out--errors (> exit-code 0))))
-            (if streaming
-                (when retval
-                  (princ (funcall (clime-output-format-encoder fmt) retval))
-                  (terpri))
-              (clime-out--flush (clime-output-format-finalize fmt) retval))
-            (if has-errors 1 0)))
+          (condition-case err
+              (progn
+                (setq retval (funcall handler ctx))
+                (when event
+                  (setf (clime-invocation-event-returned-p event) t
+                        (clime-invocation-event-return-value event) retval)))
+            (clime-usage-error
+             (signal (car err) (cdr err)))
+            (clime-help-requested
+             (signal (car err) (cdr err)))
+            (error
+             (if debug-on-error
+                 (signal (car err) (cdr err))
+               (setq failure (clime-run--error-from-condition err))
+               (clime-run--render-handler-error
+                fmt streaming (plist-get (cdr failure) :message)))))
+          (pcase-let* ((`(,result . ,render)
+                        (if failure
+                            (cons (clime-make-dispatch-response
+                                   :outcome (car failure) :error (cdr failure))
+                                  (list :rendered nil))
+                          (clime-run--interpret-return retval fmt))))
+            (pcase render
+              (`(:body ,body) (princ body))
+              (`(:error ,message)
+               (clime-run--render-handler-error fmt streaming message)
+               (unless streaming
+                 (clime-out--flush (clime-output-format-finalize fmt) nil result)))
+              (`(:rendered ,_)
+               (unless streaming
+                 (clime-out--flush (clime-output-format-finalize fmt) nil result)))
+              (`(:value ,value)
+               (if streaming
+                   (when value
+                     (princ (funcall (clime-output-format-encoder fmt) value))
+                     (terpri))
+                 (clime-out--flush (clime-output-format-finalize fmt) value result))))
+            result))
       (when event
         (setf (clime-invocation-event-execution-duration event)
               (- (float-time) (clime-context-start-time ctx)))))))
+
+(defun clime-run--annotate-event (event result)
+  "Set EVENT's terminal fields from canonical RESULT, in one place.
+Phase, error mirrors, exit code and result all derive from RESULT; a
+handler-returned response is recorded by its semantic value."
+  (let ((typed-error (clime-dispatch-response-error result)))
+    (setf (clime-invocation-event-phase event) (clime-dispatch-response-outcome result)
+          (clime-invocation-event-error-type event) (plist-get typed-error :type)
+          (clime-invocation-event-error-message event) (plist-get typed-error :message)
+          (clime-invocation-event-exit-code event) (clime-result-exit-code result)
+          (clime-invocation-event-result event) result)
+    (when (clime-dispatch-response-p (clime-invocation-event-return-value event))
+      (setf (clime-invocation-event-return-value event)
+            (and (clime-dispatch-response-value-p result)
+                 (clime-dispatch-response-value result))))))
 
 (defun clime-run--fire-invocation (app event)
   "Fire `:on-invocation' hooks on APP with the `clime-invocation-event' EVENT.
@@ -226,11 +474,11 @@ closing a lifecycle boundary owned by an outer runner."
 
 ;;; ─── Values → Execute Pipeline ──────────────────────────────────────────
 
-(defun clime-run-from-values (app node path values &optional request)
-  "Run NODE's handler from VALUES.
-Return (EXIT-CODE . OUTPUT).
-Creates a parse-result, finalizes it, builds a context, and executes
-the handler.  Output is captured via `with-output-to-string'.
+(defun clime-run-result-from-values (app node path values &optional request)
+  "Run NODE's handler from VALUES and return the canonical result.
+The result is a `clime-dispatch-response' whose body is the captured output;
+format and content type are left to adapters.  Creates a parse-result,
+finalizes it, builds a context, and executes the handler.
 
 This is a trusted in-process entry for an already resolved NODE; it is
 not a surface path gate.  External adapters must resolve untrusted command
@@ -241,13 +489,15 @@ APP is the root app.  NODE is the terminal node (command or group with
 handler).  PATH is the command path list.  VALUES is an alist of
 \(NAME . (VALUE . SOURCE)) pairs.
 
-Exit codes: 0 = success/help/version, 1 = runtime error, 2 = usage error."
+The terminal invocation event is delivered here, or handed to the adapter
+finalizer when `clime-run--invocation-event-finalizer' is bound."
   ;; Coerce string values to declared types before building the parse-result.
   ;; CLI pass-1 and invoke UI produce typed values; this handles serve/IPC
   ;; where query params arrive as strings.
   (let ((scope (cons node (clime-node-ancestors node))))
     (setq values (clime--coerce-string-values scope values)))
-  (let ((abort-finalizer nil)
+  (let ((clime-run--batch-launcher-help nil)
+        (abort-finalizer nil)
         (clime-run--lifecycle-terminal-delivered nil))
     (unwind-protect
         (let* ((start-time (float-time))
@@ -259,84 +509,77 @@ Exit codes: 0 = success/help/version, 1 = runtime error, 2 = usage error."
                                      (clime-run--start-lifecycle
                                       app (or clime--invocation-surface 'run-from-values)
                                       start-time))))
-         (event (clime-invocation-event--create
-                 :app app
-                 :invocation-id clime-run--invocation-id
-                 :surface (or clime--invocation-surface 'run-from-values)
-                 :path path :display-path path
-                 :params (clime-values-plist values)
-                 :provided-params (clime-run--provided-params values)
-                 :command (and (clime-command-p node) node)
-                 :format clime-out--active-format
-                 :start-time start-time))
-         (result (clime-parse-result--create
-                  :command (if (clime-command-p node) node nil)
-                  :node node
-                  :path path
-                  :display-path path
-                  :params (clime-values-plist values)
-                  :values (copy-sequence values)
-                  :tree app))
-         (exit-code nil)
-         (output (with-output-to-string
-                   (when clime-run--invocation-event-finalizer
-                     (setq clime-run--active-invocation-event event))
-                   (setq exit-code
-                         (condition-case err
-                             (clime-dotenv-with-app-env app
-                               (clime-parse-finalize result)
-                               (let ((ctx (clime--build-context app result request)))
-                                 (setf (clime-invocation-event-context event) ctx
-                                       (clime-invocation-event-params event) (clime-context-params ctx)
-                                       (clime-invocation-event-provided-params event)
-                                       (clime-run--provided-params
-                                        (clime-parse-result-values result))
-                                       (clime-invocation-event-path event) (clime-context-path ctx))
-                                 (let ((code (clime-run--execute
-                                              (clime-node-handler node) ctx event)))
-                                   (if clime-run--last-error
-                                       (setf (clime-invocation-event-phase event) 'runtime-error
-                                             (clime-invocation-event-error-type event) (car clime-run--last-error)
-                                             (clime-invocation-event-error-message event) (cdr clime-run--last-error))
-                                     (setf (clime-invocation-event-phase event) 'completed))
-                                   code)))
-                           (clime-usage-error
-                            ;; For a STRUCTURED format (e.g. clime-serve with
-                            ;; a json default-format) render the message via
-                            ;; the format's error handler so the body is the
-                            ;; format's error envelope, not raw text.  The
-                            ;; default `text' handler emits to `message'
-                            ;; (stderr); keep the historical raw `princ' to
-                            ;; stdout for it so plain-text callers (e.g.
-                            ;; clime-invoke) are unchanged.
-                            (if (eq (clime-output-format-name
-                                     clime-out--active-format)
-                                    'text)
-                                (princ (cadr err))
-                              (funcall (clime-output-format-error-handler
-                                        clime-out--active-format)
-                                       (cadr err)))
-                            (setf (clime-invocation-event-phase event) 'usage-error
-                                  (clime-invocation-event-error-type event) (car err)
-                                  (clime-invocation-event-error-message event) (cadr err))
-                            2)
-                           (clime-help-requested
-                            (clime--print-help (cdr err))
-                            (setf (clime-invocation-event-phase event)
-                                  (if (plist-get (cdr err) :version) 'version 'help))
-                            0)
-                           (error
-                            (princ (error-message-string err))
-                            (setf (clime-invocation-event-phase event) 'runtime-error
-                                  (clime-invocation-event-error-type event) (car err)
-                                  (clime-invocation-event-error-message event) (error-message-string err))
-                            1))))))
-    (setf (clime-invocation-event-exit-code event) (or exit-code 0)
-          (clime-invocation-event-duration event) (- (float-time) start-time))
+               (event (clime-invocation-event--create
+                       :app app
+                       :invocation-id clime-run--invocation-id
+                       :surface (or clime--invocation-surface 'run-from-values)
+                       :path path :display-path path
+                       :params (clime-values-plist values)
+                       :provided-params (clime-run--provided-params values)
+                       :command (and (clime-command-p node) node)
+                       :format clime-out--active-format
+                       :start-time start-time))
+               (parse-result (clime-parse-result--create
+                              :command (if (clime-command-p node) node nil)
+                              :node node
+                              :path path
+                              :display-path path
+                              :params (clime-values-plist values)
+                              :values (copy-sequence values)
+                              :tree app))
+               (result nil)
+               (output
+                (with-output-to-string
+                  (when clime-run--invocation-event-finalizer
+                    (setq clime-run--active-invocation-event event))
+                  (setq result
+                        (condition-case err
+                            (clime-dotenv-with-app-env app
+                              (clime-parse-finalize parse-result)
+                              (let ((ctx (clime--build-context app parse-result request)))
+                                (setf (clime-invocation-event-context event) ctx
+                                      (clime-invocation-event-params event) (clime-context-params ctx)
+                                      (clime-invocation-event-provided-params event)
+                                      (clime-run--provided-params
+                                       (clime-parse-result-values parse-result))
+                                      (clime-invocation-event-path event) (clime-context-path ctx))
+                                (clime-run--execute (clime-node-handler node) ctx event)))
+                          (clime-usage-error
+                           ;; For a STRUCTURED format (e.g. clime-serve with
+                           ;; a json default-format) render the message via
+                           ;; the format's error handler so the body is the
+                           ;; format's error envelope, not raw text.  The
+                           ;; default `text' handler emits to `message'
+                           ;; (stderr); keep the historical raw `princ' to
+                           ;; stdout for it so plain-text callers (e.g.
+                           ;; clime-invoke) are unchanged.
+                           (clime-run--render-boundary-error
+                            (clime-run--condition-result err)
+                            (if (eq (clime-output-format-name clime-out--active-format) 'text)
+                                #'princ
+                              (clime-output-format-error-handler clime-out--active-format))))
+                          (clime-help-requested
+                           (clime-run--render-help-result (cdr err)))
+                          (error
+                           (let ((failed (clime-run--condition-result err)))
+                             (clime-run--render-boundary-error failed #'princ))))))))
+          (setf (clime-dispatch-response-body result) output)
+          (clime-run--annotate-event event result)
+          (setf (clime-invocation-event-duration event) (- (float-time) start-time))
           (clime-run--complete-invocation app event outer-id)
-          (cons (or exit-code 0) output))
+          result)
       (when clime-run--lifecycle-terminal-delivered
         (clime-run--unregister-abort-finalizer abort-finalizer)))))
+
+(defun clime-run-from-values (app node path values &optional request)
+  "Run NODE's handler from VALUES.
+Return (EXIT-CODE . OUTPUT), the CLI projection of the canonical result
+from `clime-run-result-from-values', which documents the arguments.
+
+Exit codes: 0 = success/help/version, 1 = runtime error, 2 = usage error."
+  (let ((result (clime-run-result-from-values app node path values request)))
+    (cons (clime-result-exit-code result)
+          (clime-dispatch-response-body result))))
 
 ;;; ─── Public API ────────────────────────────────────────────────────────
 
@@ -385,7 +628,7 @@ the format and drives all output behavior through the format struct."
                  :app app :invocation-id clime-run--invocation-id
                  :surface 'cli :argv argv
                  :format active-fmt :start-time start-time))
-         (exit-code
+         (result
           (condition-case err
               (clime-dotenv-with-app-env app
                 (let* ((setup (clime-app-setup app))
@@ -417,48 +660,40 @@ the format and drives all output behavior through the format struct."
                           (clime-invocation-event-provided-params event)
                           (clime-run--provided-params
                            (clime-parse-result-values result)))
-                    (if (not handler)
-                        (progn
-                          (setf (clime-invocation-event-phase event) 'no-handler)
-                          0)
-                      (let ((code (clime-run--execute handler ctx event)))
-                        (if clime-run--last-error
-                            (setf (clime-invocation-event-phase event) 'runtime-error
-                                  (clime-invocation-event-error-type event) (car clime-run--last-error)
-                                  (clime-invocation-event-error-message event) (cdr clime-run--last-error))
-                          (setf (clime-invocation-event-phase event) 'completed))
-                        code)))))
+                    (if handler
+                        (clime-run--execute handler ctx event)
+                      (let ((empty (clime-make-dispatch-response :outcome 'no-handler)))
+                        (when (clime-out--default-buffered-p clime-out--active-format)
+                          (let (clime-out--items clime-out--errors)
+                            (clime-out--flush nil nil empty)))
+                        empty)))))
             (clime-help-requested
-             (clime--print-help (cdr err))
-             (setf (clime-invocation-event-phase event)
-                   (if (plist-get (cdr err) :version) 'version 'help)
-                   (clime-invocation-event-path event) (plist-get (cdr err) :path))
-             0)
+             (setf (clime-invocation-event-path event) (plist-get (cdr err) :path))
+             (clime-run--render-help-result (cdr err)))
             (clime-usage-error
-             (funcall (clime-output-format-error-handler clime-out--active-format) (cadr err))
-             (when-let ((err-path (plist-get (cddr err) :path)))
-               (funcall (clime-output-format-error-handler clime-out--active-format)
-                        (format "Try '%s --help' for more information."
-                                (string-join err-path " "))))
-             (setf (clime-invocation-event-phase event) 'usage-error
-                   (clime-invocation-event-error-type event) (car err)
-                   (clime-invocation-event-error-message event) (cadr err)
-                   (clime-invocation-event-path event) (plist-get (cddr err) :path))
-             2)
+             (let ((failed (clime-run--render-boundary-error
+                            (clime-run--condition-result err)
+                            (clime-output-format-error-handler clime-out--active-format))))
+               (when-let ((err-path (plist-get (cddr err) :path)))
+                 (let ((hint (format "Try '%s --help' for more information."
+                                     (string-join err-path " "))))
+                   (if (clime-out--default-buffered-p clime-out--active-format)
+                       (message "%s" hint)
+                     (funcall (clime-output-format-error-handler clime-out--active-format) hint))))
+               (setf (clime-invocation-event-path event) (plist-get (cddr err) :path))
+               failed))
             (error
              ;; In debug mode, re-signal so a backtrace prints; the unified
              ;; hook cannot receive a finalized event on this path.
              (if debug-on-error
                  (signal (car err) (cdr err))
-               (funcall (clime-output-format-error-handler clime-out--active-format) (error-message-string err))
-               (setf (clime-invocation-event-phase event) 'runtime-error
-                     (clime-invocation-event-error-type event) (car err)
-                     (clime-invocation-event-error-message event) (error-message-string err))
-               1)))))
-    (setf (clime-invocation-event-exit-code event) exit-code
-          (clime-invocation-event-duration event) (- (float-time) start-time))
+               (let ((failed (clime-run--condition-result err)))
+                 (clime-run--render-boundary-error
+                  failed (clime-output-format-error-handler clime-out--active-format))))))))
+          (clime-run--annotate-event event result)
+          (setf (clime-invocation-event-duration event) (- (float-time) start-time))
           (clime-run--complete-invocation app event)
-          exit-code)
+          (clime-result-exit-code result))
       (when clime-run--lifecycle-terminal-delivered
         (clime-run--unregister-abort-finalizer abort-finalizer)))))
 
@@ -489,7 +724,8 @@ No-op when called from an interactive Emacs session."
     ;; is a defvaralias for `command-line-args-left' and would be
     ;; clobbered by the setq below under dynamic binding.
     (let ((args command-line-args-left)
-          (argv0 (getenv "CLIME_ARGV0")))
+          (argv0 (getenv "CLIME_ARGV0"))
+          (clime-run--batch-launcher-help clime-run--launcher-timeout))
       ;; Override usage program name with the executable filename
       (when (and argv0 (not (string-empty-p argv0)))
         (setf (clime-app-argv0 app)
@@ -539,7 +775,8 @@ Does NOT call `kill-emacs'.  Returns nil."
          (out-buf (generate-new-buffer " *clime-client-out*"))
          (err-msgs nil)
          (exit-code
-          (let ((standard-output out-buf)
+          (let ((clime-run--batch-launcher-help nil)
+                (standard-output out-buf)
                 (inhibit-message t)
                 (debug-on-error nil))
             (cl-letf (((symbol-function 'message)

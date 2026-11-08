@@ -3,7 +3,7 @@
 * Getting Started
 
 1. Fork and clone the repository
-2. Run ~make test~ to ensure everything passes
+2. Run ~make test-full~ to ensure the exhaustive inventory passes
 3. Create a feature branch (~feature/your-feature~ or ~fix/your-fix~)
 
 * Development
@@ -11,7 +11,8 @@
 ** Running Tests
 
 #+begin_src sh
-make test                                  # Run all tests
+make test                                  # Run the named representative
+make test-full                             # Build executables and run all tests
 make test SELECT="^clime-test-core"     # Run specific tests
 make compile                               # Byte-compile
 make clean                                 # Clean artifacts
@@ -32,6 +33,6 @@ make clean                                 # Clean artifacts
 
 * Submitting Changes
 
-1. Ensure all tests pass (~make test~)
+1. Ensure all tests pass (~make test-full~)
 2. Byte-compile cleanly (~make compile~)
 3. Open a pull request with a clear description

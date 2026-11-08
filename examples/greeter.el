@@ -50,7 +50,7 @@
               ("greeter hello World --shout" . "Say hello loudly")
               ("greeter buffers --json" . "List daemon buffers as JSON"))
 
-  (clime-output-format json ("--json") :help "Output as JSON")
+  (clime-output-format json ("--json") :help "Output an ok/data/error JSON envelope")
 
   ;; ── hello ──────────────────────────────────────────────────────────
 
@@ -94,7 +94,7 @@
   (clime-command buffers
     :help "List buffers in the running Emacs daemon."
     :examples '(("greeter buffers" . "List buffer names")
-                ("greeter buffers --json" . "List as JSON array"))
+                ("greeter buffers --json" . "List as an array under JSON data"))
 
     (clime-opt files-only ("--files" "-f") :bool
       :help "Only show file-visiting buffers")
@@ -106,7 +106,9 @@
                      (buffer-list))))
           (dolist (buf bufs)
             (let ((name (buffer-name buf)))
-              (clime-out `((buffer . ,name)) :text name))))))))
+              (clime-out `((buffer . ,name)) :text name)))
+          ;; Items override this value; an empty listing still has array data.
+          (when (eq (clime-out-format) 'json) []))))))
 
 (provide 'greeter)
 ;;; Entrypoint:

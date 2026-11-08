@@ -438,10 +438,13 @@ could signal with non-standard data.  The guard must handle this."
 ;;; ─── clime-run--execute ─────────────────────────────────────────────
 
 (ert-deftest clime-test-run/execute-returns-0-on-success ()
-  "Successful handler returns exit code 0."
-  (let* ((ctx (clime-context--create :app nil :command nil :path nil :params nil))
-         (code (clime-run--execute (lambda (_) "ok") ctx)))
-    (should (= 0 code))))
+  "Successful handler returns a completed result that projects to exit 0."
+  (let ((ctx (clime-context--create :app nil :command nil :path nil :params nil))
+        (result nil))
+    (with-output-to-string
+      (setq result (clime-run--execute (lambda (_) "ok") ctx)))
+    (should (eq 'completed (clime-dispatch-response-outcome result)))
+    (should (= 0 (clime-result-exit-code result)))))
 
 (ert-deftest clime-test-run/execute-re-signals-usage-error ()
   "Usage error is re-signaled to caller."
@@ -458,13 +461,14 @@ could signal with non-standard data.  The guard must handle this."
      :type 'clime-help-requested)))
 
 (ert-deftest clime-test-run/execute-generic-error-returns-1 ()
-  "Generic error returns exit code 1 when debug-on-error is nil."
+  "Generic error returns a runtime-error result (exit 1) when debug-on-error is nil."
   (let ((debug-on-error nil)
         (ctx (clime-context--create :app nil :command nil :path nil :params nil))
-        (code nil))
+        (result nil))
     (with-output-to-string
-      (setq code (clime-run--execute (lambda (_) (error "boom")) ctx)))
-    (should (= 1 code))))
+      (setq result (clime-run--execute (lambda (_) (error "boom")) ctx)))
+    (should (eq 'runtime-error (clime-dispatch-response-outcome result)))
+    (should (= 1 (clime-result-exit-code result)))))
 
 ;;; ─── removed after-execute hook ─────────────────────────────────────────
 
@@ -1189,6 +1193,338 @@ renamed or dropped, the documented recipe breaks and this test fails."
      (with-temp-buffer
        (insert-file-contents target)
        (should (string-prefix-p "#!/usr/bin/env bash" (buffer-string)))))))
+
+(ert-deftest clime-test-run/client-wrapper-array-expansions-guarded ()
+  "Every \"${NAME[@]}\" expansion in the wrapper is guarded against `set -u'.
+Bash before 4.4 treats an empty array as unbound under nounset, and macOS
+ships /bin/bash 3.2, so each expansion must read ${NAME[@]+\"${NAME[@]}\"}.
+This scan discriminates on any host; the execution control below needs 3.2."
+  (let ((wrapper (clime-make--make-client-wrapper
+                  'my-app '("/opt/clime") "/home/user/my-app.el"))
+        (start 0) names unguarded)
+    (while (string-match "\"\\${\\([A-Z_]+\\)\\[@\\]}\"" wrapper start)
+      (let ((name (match-string 1 wrapper)))
+        (push name names)
+        (unless (string-suffix-p (format "${%s[@]+" name)
+                                 (substring wrapper 0 (match-beginning 0)))
+          (push name unguarded))
+        (setq start (match-end 0))))
+    ;; Both known sites must be found, so the scan cannot pass vacuously.
+    (should (equal '("APP_ARGS" "EC_ARGS") (sort (delete-dups names) #'string<)))
+    (should (null unguarded))))
+
+(defun clime-test-run--wrapper-setup (env)
+  "Write a client wrapper and an `emacsclient' stub in `default-directory'.
+The stub records its non-form arguments, the wrapper's argv file, the
+wrapper's in file when present, and whether its own stdin is a terminal;
+then it answers through the client protocol files.  Return a plist of
+:wrapper :cap-dir and :env, the environment to run the wrapper in: ENV
+entries, then PATH with the stub first and TMPDIR inside the temporary
+directory, without EMACS_SOCKET_NAME or EMACS_SERVER_FILE."
+  (let* ((stub-dir (expand-file-name "stub"))
+         (cap-dir (expand-file-name "cap"))
+         (tmp-dir (expand-file-name "tmp"))
+         (wrapper (expand-file-name "wrapper"))
+         (stub (expand-file-name "emacsclient" stub-dir)))
+    (make-directory stub-dir)
+    (make-directory cap-dir)
+    (make-directory tmp-dir)
+    (clime-make--write-client-wrapper
+     wrapper 'my-app '("/opt/clime") "/home/user/my-app.el" nil)
+    (with-temp-file stub
+      (insert "#!/bin/sh\n"
+              "cap='" cap-dir "'\n"
+              ": > \"$cap/ec-args\"\n"
+              "for a in \"$@\"; do\n"
+              "  case \"$a\" in\n"
+              "    '(progn'*) dir=$(printf '%s' \"$a\" | sed -n 's/.*clime-run-client [^ ]* \"\\([^\"]*\\)\".*/\\1/p') ;;\n"
+              "    *) printf '%s\\n' \"$a\" >> \"$cap/ec-args\" ;;\n"
+              "  esac\n"
+              "done\n"
+              "cp \"$dir/argv\" \"$cap/argv\"\n"
+              "if [ -e \"$dir/in\" ]; then cp \"$dir/in\" \"$cap/in\"; fi\n"
+              "if [ -t 0 ]; then echo tty; else echo notty; fi > \"$cap/tty\"\n"
+              "printf 'stub-out' > \"$dir/out\"\n"
+              "printf '3' > \"$dir/exit\"\n"))
+    (set-file-modes stub #o755)
+    (list :wrapper wrapper
+          :cap-dir cap-dir
+          :env (append env
+                       (list (concat "PATH=" stub-dir ":/usr/bin:/bin")
+                             (concat "TMPDIR=" tmp-dir "/"))
+                       (cl-remove-if
+                        (lambda (entry)
+                          (string-match-p
+                           "\\`\\(EMACS_SOCKET_NAME\\|EMACS_SERVER_FILE\\|PATH\\|TMPDIR\\)="
+                           entry))
+                        process-environment)))))
+
+(defun clime-test-run--read-bytes (file)
+  "Return FILE's bytes as a unibyte string, or nil when FILE is absent."
+  (when (file-exists-p file)
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert-file-contents-literally file)
+      (buffer-string))))
+
+(defun clime-test-run--wrapper-capture (cap-dir)
+  "Return the stub's records in CAP-DIR as a plist.
+:argv is the raw argv bytes, :ec-args one argument per line, :in the
+wrapper's buffered stdin (nil when it wrote none) and :tty the stub's
+\"tty\" or \"notty\" for its own stdin."
+  (list :argv (clime-test-run--read-bytes (expand-file-name "argv" cap-dir))
+        :ec-args (clime-test-run--read-bytes (expand-file-name "ec-args" cap-dir))
+        :in (clime-test-run--read-bytes (expand-file-name "in" cap-dir))
+        :tty (let ((tty (clime-test-run--read-bytes (expand-file-name "tty" cap-dir))))
+               (and tty (string-trim tty)))))
+
+(defun clime-test-run--wrapper-exec (bash args &optional env producer)
+  "Run a generated client wrapper under BASH with ARGS against a stub.
+See `clime-test-run--wrapper-setup' for the stub and ENV.  Stdin is
+/dev/null, or, when PRODUCER is a /bin/sh command, a real pipe from
+PRODUCER.  Return a plist of :status :stdout :stderr plus the stub's
+records (see `clime-test-run--wrapper-capture')."
+  (clime-test-with-temp-dir
+    (let* ((setup (clime-test-run--wrapper-setup env))
+           (err-file (expand-file-name "stderr"))
+           (process-environment (plist-get setup :env))
+           (command (if producer
+                        (append (list "/bin/sh" "-c"
+                                      (concat producer " | \"$0\" \"$@\"")
+                                      bash (plist-get setup :wrapper))
+                                args)
+                      (append (list bash (plist-get setup :wrapper)) args)))
+           (result (with-temp-buffer
+                     (list (apply #'call-process (car command) "/dev/null"
+                                  (list t err-file) nil (cdr command))
+                           (buffer-string)))))
+      (append (list :status (car result)
+                    :stdout (cadr result)
+                    :stderr (clime-test-run--read-bytes err-file))
+              (clime-test-run--wrapper-capture (plist-get setup :cap-dir))))))
+
+(ert-deftest clime-test-run/client-wrapper-runs-under-system-bash ()
+  "The generated wrapper runs under /bin/bash, which is 3.2 on macOS.
+Empty argument and connection-flag arrays must not abort under `set -u';
+argument bytes, connection flags and the exit code pass through intact."
+  (skip-unless (file-executable-p "/bin/bash"))
+  (ert-info ((car (process-lines "/bin/bash" "-c" "echo \"$BASH_VERSION\""))
+             :prefix "bash: ")
+    (dolist (spec '((() nil "\0" "--eval\n")
+                    (("hello" "two words") nil "hello\0two words\0" "--eval\n")
+                    (("--socket-name" "s" "hello") nil "hello\0"
+                     "--socket-name\ns\n--eval\n")
+                    (("hello") ("EMACS_SERVER_FILE=/srv/emacs-server") "hello\0"
+                     "--server-file\n/srv/emacs-server\n--eval\n")))
+      (pcase-let* ((`(,args ,env ,argv ,ec-args) spec)
+                   (run (clime-test-run--wrapper-exec "/bin/bash" args env)))
+        (ert-info ((format "%S %S" args env) :prefix "case: ")
+          (should (equal "" (plist-get run :stderr)))
+          (should (= 3 (plist-get run :status)))
+          (should (equal "stub-out" (plist-get run :stdout)))
+          (should (equal argv (plist-get run :argv)))
+          (should (equal ec-args (plist-get run :ec-args))))))))
+
+;;; ─── Client Wrapper Stdin ───────────────────────────────────────────
+;;
+;; The wrapper buffers stdin into DIR/in by a lexical rule: when stdin is
+;; not a terminal and an application argument is exactly "-" or is
+;; "--NAME=-" (the value after the first "=" is exactly "-"), it reads
+;; stdin to EOF.  The rule is a superset of the parser's stdin sentinel:
+;; it also fires for sentinel-shaped tokens the parser takes literally.
+
+(defconst clime-test-run--stdin-rows
+  '((("echo" "-") t t)
+    (("echo" "--text=-") t t)
+    (("echo" "--text" "-") t t)
+    (("echo" "--" "-") t t)
+    (("echo" "--text" "--" "-") t t)
+    (("echo" "--text=--" "-") t t)
+    (("echo" "--" "--text=-") t nil)
+    (("echo" "--bogus=-") t nil)
+    (("echo" "--help" "-") t nil)
+    (("echo" "-t-") nil nil)
+    (("echo" "a=-") nil nil)
+    (("echo" "--text=a=-") nil nil)
+    (("echo" "hi") nil nil))
+  "Rows (ARGV WRAPPER-CAPTURES PARSER-READS-STDIN).
+WRAPPER-CAPTURES is the documented wrapper rule; PARSER-READS-STDIN is
+what `clime-run' does with the same argv.  The table covers the current
+resolver call sites; a parser change that adds a sentinel spelling must
+add its rows.")
+
+(defun clime-test-run--wrapper-pty (bash args deadline)
+  "Run a generated client wrapper under BASH with ARGS on a pseudo-terminal.
+Wait at most DEADLINE seconds.  On expiry, kill the wrapper's own process
+group (the pty child leads its own session) and nothing else.  Return a
+plist of :status (nil on expiry) :timed-out :leftover (pids still in that
+group after cleanup) plus the stub's records."
+  (clime-test-with-temp-dir
+    (let* ((setup (clime-test-run--wrapper-setup nil))
+           (process-environment (plist-get setup :env))
+           (proc (make-process :name "clime-wrapper-pty"
+                               :buffer (generate-new-buffer " *wrapper-pty*")
+                               :command (append (list bash (plist-get setup :wrapper))
+                                                args)
+                               :connection-type 'pty
+                               :noquery t))
+           (pgid (process-id proc))
+           (end (+ (float-time) deadline))
+           timed-out)
+      (unwind-protect
+          (progn
+            (while (and (process-live-p proc) (< (float-time) end))
+              (accept-process-output proc 0.05))
+            (when (process-live-p proc)
+              (setq timed-out t)
+              (signal-process (- pgid) 'KILL)
+              (let ((end2 (+ (float-time) 5)))
+                (while (and (process-live-p proc) (< (float-time) end2))
+                  (accept-process-output proc 0.05))))
+            (append (list :status (and (not timed-out) (process-exit-status proc))
+                          :timed-out timed-out
+                          :leftover (ignore-errors
+                                      (process-lines-ignore-status
+                                       "pgrep" "-g" (number-to-string pgid))))
+                    (clime-test-run--wrapper-capture (plist-get setup :cap-dir))))
+        (when (process-live-p proc) (delete-process proc))
+        (kill-buffer (process-buffer proc))))))
+
+(ert-deftest clime-test-run/client-wrapper-pipes-stdin-under-system-bash ()
+  "Piped stdin reaches DIR/in under /bin/bash, which is 3.2 on macOS.
+Bash 3.2's `read -t 0' never reports pending pipe data, so an
+availability poll drops the input there."
+  (skip-unless (file-executable-p "/bin/bash"))
+  (ert-info ((car (process-lines "/bin/bash" "-c" "echo \"$BASH_VERSION\""))
+             :prefix "bash: ")
+    (let ((run (clime-test-run--wrapper-exec
+                "/bin/bash" '("echo" "-") nil "printf DATA")))
+      (should (equal "DATA" (plist-get run :in)))
+      (should (equal "echo\0-\0" (plist-get run :argv)))
+      (should (= 3 (plist-get run :status)))
+      (should (equal "stub-out" (plist-get run :stdout)))
+      (should (equal "" (plist-get run :stderr))))))
+
+(ert-deftest clime-test-run/client-wrapper-waits-for-slow-stdin ()
+  "Stdin written after the wrapper starts is still read, to EOF."
+  (skip-unless (file-executable-p "/bin/bash"))
+  (let ((run (clime-test-run--wrapper-exec
+              "/bin/bash" '("echo" "-") nil "{ sleep 0.5; printf DATA; }")))
+    (should (equal "DATA" (plist-get run :in)))
+    (should (= 3 (plist-get run :status)))))
+
+(ert-deftest clime-test-run/client-wrapper-stdin-rule ()
+  "The wrapper buffers stdin exactly for the documented argument rule.
+Connection flags are not application arguments: `--socket-name -'
+names a socket and does not request stdin."
+  (skip-unless (file-executable-p "/bin/bash"))
+  (dolist (row clime-test-run--stdin-rows)
+    (pcase-let* ((`(,args ,captures ,_) row)
+                 (run (clime-test-run--wrapper-exec
+                       "/bin/bash" args nil "printf DATA")))
+      (ert-info ((format "%S" args) :prefix "argv: ")
+        (should (equal (and captures "DATA") (plist-get run :in)))
+        (should (equal (concat (mapconcat #'identity args "\0") "\0")
+                       (plist-get run :argv)))
+        (should (= 3 (plist-get run :status))))))
+  (let ((run (clime-test-run--wrapper-exec
+              "/bin/bash" '("--socket-name" "-" "echo") nil "printf DATA")))
+    (should-not (plist-get run :in))
+    (should (equal "echo\0" (plist-get run :argv)))
+    (should (equal "--socket-name\n-\n--eval\n" (plist-get run :ec-args)))))
+
+(ert-deftest clime-test-run/client-wrapper-stdin-rule-covers-parser ()
+  "Every row where the parser reads stdin is one the wrapper buffers.
+Each row's argv is what the wrapper forwarded, run through `clime-run'
+with a stdin file.  Rows the wrapper buffers but the parser takes
+literally are exactly the documented over-capture cases."
+  (skip-unless (file-executable-p "/bin/bash"))
+  (eval '(clime-app clime-test--stdin-rule-app
+           :version "1"
+           (clime-command echo
+             :help "Echo"
+             (clime-option text ("--text" "-t") :help "Text")
+             (clime-arg rest :help "Rest" :nargs :rest :required nil)
+             (clime-handler (ctx)
+               (princ (format "%S %S" (clime-ctx-get ctx 'text)
+                              (clime-ctx-get ctx 'rest)))
+               nil)))
+        t)
+  (clime-test-with-temp-dir
+    (let ((stdin-file (expand-file-name "stdin"))
+          over-captured)
+      (with-temp-file stdin-file (insert "FROM-STDIN"))
+      (dolist (row clime-test-run--stdin-rows)
+        (pcase-let* ((`(,args ,captures ,reads) row)
+                     (forwarded (split-string
+                                 (plist-get (clime-test-run--wrapper-exec
+                                             "/bin/bash" args nil "printf DATA")
+                                            :argv)
+                                 "\0" t))
+                     (output (let ((process-environment
+                                    (cons (concat "CLIME_STDIN_FILE=" stdin-file)
+                                          process-environment))
+                                   (inhibit-message t))
+                               (with-output-to-string
+                                 (clime-run clime-test--stdin-rule-app forwarded))))
+                     (parser-reads (and (string-search "FROM-STDIN" output) t)))
+          (ert-info ((format "%S => %S" args output) :prefix "row: ")
+            (should (equal args forwarded))
+            (should (eq reads parser-reads))
+            (should (or (not parser-reads) captures)))
+          (when (and captures (not parser-reads))
+            (push args over-captured))))
+      (should (equal '(("echo" "--" "--text=-") ("echo" "--bogus=-")
+                       ("echo" "--help" "-"))
+                     (nreverse over-captured))))))
+
+(ert-deftest clime-test-run/client-wrapper-empty-stdin ()
+  "A sentinel with stdin at EOF buffers an empty DIR/in.
+Clime then reports its usual no-input usage error."
+  (skip-unless (file-executable-p "/bin/bash"))
+  (dolist (producer '(nil ":"))
+    (ert-info ((format "%S" producer) :prefix "producer: ")
+      (should (equal "" (plist-get (clime-test-run--wrapper-exec
+                                    "/bin/bash" '("echo" "-") nil producer)
+                                   :in)))))
+  (eval '(clime-app clime-test--empty-stdin-app
+           :version "1"
+           (clime-command echo
+             :help "Echo"
+             (clime-arg text :help "Text")
+             (clime-handler (ctx)
+               (princ (clime-ctx-get ctx 'text))
+               nil)))
+        t)
+  (clime-test-with-temp-dir
+    (let ((dir default-directory))
+      (with-temp-file (expand-file-name "argv" dir) (insert "echo\0-\0"))
+      (with-temp-file (expand-file-name "in" dir))
+      (clime-run-client 'clime-test--empty-stdin-app dir)
+      (should (equal "2" (clime-test-run--read-bytes (expand-file-name "exit" dir))))
+      (should (string-search "no input available"
+                             (clime-test-run--read-bytes (expand-file-name "err" dir)))))))
+
+(ert-deftest clime-test-run/client-wrapper-no-sentinel-ignores-stdin ()
+  "Without a sentinel-shaped argument, piped stdin is not buffered."
+  (skip-unless (file-executable-p "/bin/bash"))
+  (let ((run (clime-test-run--wrapper-exec
+              "/bin/bash" '("echo" "hi") nil "printf DATA")))
+    (should-not (plist-get run :in))
+    (should (equal "echo\0hi\0" (plist-get run :argv)))
+    (should (= 3 (plist-get run :status)))))
+
+(ert-deftest clime-test-run/client-wrapper-leaves-terminal-stdin ()
+  "With a terminal on stdin, a sentinel does not make the wrapper read it.
+The stub proves its stdin, inherited from the wrapper, is a terminal."
+  (skip-unless (and (file-executable-p "/bin/bash") (executable-find "pgrep")))
+  (let ((run (clime-test-run--wrapper-pty "/bin/bash" '("echo" "-") 10)))
+    (should-not (plist-get run :timed-out))
+    (should (equal "tty" (plist-get run :tty)))
+    (should-not (plist-get run :in))
+    (should (equal "echo\0-\0" (plist-get run :argv)))
+    (should (eql 3 (plist-get run :status)))
+    (should-not (plist-get run :leftover))))
 
 ;;; ─── clime-run-from-values ──────────────────────────────────────────────
 

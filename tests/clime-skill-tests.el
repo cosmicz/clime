@@ -26,6 +26,12 @@
 (require 'clime-make)
 (require 'clime-test-helpers)
 
+(defconst clime-skill-test--root
+  (file-name-directory
+   (directory-file-name
+    (file-name-directory (or load-file-name buffer-file-name))))
+  "Root directory of the clime project, for loading shipped examples.")
+
 ;;; ─── Sentinels ─────────────────────────────────────────────────────────
 
 (defconst clime-skill-test--secret "SENTINEL-SECRET-DO-NOT-LEAK-9f3a2b7c"
@@ -806,6 +812,194 @@ contains the sentinel and is not a generated artifact."
           (insert-file-contents f)
           (should-not (string-match-p clime-skill-test--secret
                                       (buffer-string))))))))
+
+;;; ─── Negation and conformer-group projection ─────────────────────────────
+
+(defun clime-skill-test--projection-app ()
+  "Fixture: negatable flags, a mutex and a zip on a command, inline group."
+  (clime-app proj-cli
+    :version "1"
+    (clime-command build
+      :help "Build things"
+      (clime-opt auto-paths ("--auto-paths") :negatable :default t
+        :help "Derive paths")
+      (clime-opt plain ("--plain") :bool :help "Plain flag")
+      (clime-opt no-cache ("--no-cache") :negatable :help "Skip cache")
+      (clime-opt color ("--color" "--colour") :negatable :help "Colorize")
+      (clime-mutex fmt :required t
+        (clime-opt table ("--table") :bool :help "Table output")
+        (clime-opt csv ("--csv") :bool :help "CSV output")
+        (clime-opt raw ("--raw") :bool :hidden t :help "Raw output"))
+      (clime-zip pair
+        (clime-opt skip ("--skip") :help "Skip item")
+        (clime-opt reason ("--reason") :help "Why"))
+      (clime-handler (ctx) (ignore ctx) ""))
+    (clime-group tools :inline :category "Tools"
+      (clime-opt tool-opt ("--tool-opt") :help "Tool option")
+      (clime-command run :help "Run" (clime-handler (ctx) (ignore ctx) "")))
+    ;; Locks --table inside build's mutex: a locked conformer option.
+    (clime-alias-for quick (build)
+      :help "Build as a table"
+      :vals '((table . t)))))
+
+(defun clime-skill-test--line (out needle)
+  "Return the line of OUT containing NEEDLE, or nil."
+  (cl-find-if (lambda (l) (string-search needle l)) (split-string out "\n")))
+
+(ert-deftest clime-test-skill/negation-flags-projected ()
+  "Negatable options carry their --no-X spellings, with parser parity."
+  (let* ((m (clime-skill-manifest (clime-skill-test--projection-app)
+                                  :command "proj"))
+         (build (clime-skill-test--node m "build")))
+    (should (equal (plist-get (clime-skill-test--opt build "--auto-paths")
+                              :negation-flags)
+                   '("--no-auto-paths")))
+    (should (equal (plist-get (clime-skill-test--opt build "--color")
+                              :negation-flags)
+                   '("--no-color" "--no-colour")))
+    ;; Controls: not negatable; already a --no- flag (no --no-no-X).
+    (should-not (plist-member (clime-skill-test--opt build "--plain")
+                              :negation-flags))
+    (should-not (plist-member (clime-skill-test--opt build "--no-cache")
+                              :negation-flags))))
+
+(ert-deftest clime-test-skill/negation-flags-rendered-and-parse ()
+  "SKILL.md shows the disabling spelling; every rendered negation parses."
+  (let* ((app (clime-skill-test--projection-app))
+         (out (clime-skill-render (clime-skill-manifest app :command "proj")))
+         (auto (clime-skill-test--line out "--auto-paths")))
+    (should (string-search "`--auto-paths / --no-auto-paths`" auto))
+    (should (string-search "default: true" auto))
+    (should (string-search "`--color, --colour / --no-color, --no-colour`" out))
+    (should-not (string-search "--no-plain" out))
+    (should-not (string-search "--no-no-cache" out))
+    ;; Each rendered negation is accepted and sets its option to nil.
+    (dolist (case '(("--no-auto-paths" . auto-paths)
+                    ("--no-color" . color)
+                    ("--no-colour" . color)))
+      (let ((values (clime-parse-result-values
+                     (clime-parse app (list "build" "--table" (car case))))))
+        (should (equal (list (car case) t)
+                       (list (car case) (and (assq (cdr case) values) t))))
+        (should (equal (list (car case) nil)
+                       (list (car case)
+                             (clime-values-value values (cdr case)))))))))
+
+(ert-deftest clime-test-skill/clime-make-skill-shows-no-auto-paths ()
+  "The shipped clime-make CLI documents how to disable --auto-paths."
+  (let ((out (clime-skill-render (clime-skill-manifest clime-make
+                                                       :command "clime-make"))))
+    (should (string-search "--no-auto-paths" out))))
+
+(ert-deftest clime-test-skill/command-conformer-options-projected ()
+  "Options inside a command's clime-mutex / clime-zip reach the manifest."
+  (let* ((m (clime-skill-manifest (clime-skill-test--projection-app)
+                                  :command "proj"))
+         (build (clime-skill-test--node m "build")))
+    (dolist (flag '("--table" "--csv" "--skip" "--reason"))
+      (should (equal (list flag t)
+                     (list flag (and (clime-skill-test--opt build flag) t)))))
+    ;; Visibility policy still applies inside the conformer group.
+    (should-not (clime-skill-test--opt build "--raw"))))
+
+(ert-deftest clime-test-skill/conformer-constraints-rendered ()
+  "SKILL.md states mutual exclusion and pairing; hidden members omitted."
+  (let ((out (clime-skill-render
+              (clime-skill-manifest (clime-skill-test--projection-app)
+                                    :command "proj"))))
+    (should (string-search "- Mutually exclusive: `--table`, `--csv` (one required)"
+                           out))
+    (should (string-search "- Use together: `--skip`, `--reason`" out))
+    (should-not (string-search "--raw" out))))
+
+(ert-deftest clime-test-skill/locked-conformer-option-excluded-publicly ()
+  "Locked options inside a command's conformer group stay out of public views.
+Locking --table via alias :vals also locks its mutex siblings
+\(`clime--propagate-group-locks'), so no mutex member is public for the
+alias; unrelated options still project, proving the traversal is live."
+  (let* ((app (clime-skill-test--projection-app))
+         (public '(:surface cli :tree-mode declaration
+                   :visibility public :value-mode static-safe))
+         (quick (car (apply #'clime-contract-find app '("quick") public)))
+         (names (lambda (visibility)
+                  (mapcar (lambda (o) (symbol-name (clime-option-name o)))
+                          (apply #'clime-contract-options quick
+                                 (plist-put (copy-sequence public)
+                                            :visibility visibility))))))
+    ;; The nested (conformer-group) path of the contract applies the policy.
+    (should (member "auto-paths" (funcall names 'public)))
+    (should (member "skip" (funcall names 'public)))
+    (dolist (locked '("table" "csv" "raw"))
+      (should-not (member locked (funcall names 'public))))
+    (should (member "table" (funcall names 'all)))
+    (should (member "csv" (funcall names 'all)))
+    (let* ((m (clime-skill-manifest app :command "proj"))
+           (node (clime-skill-test--node m "quick"))
+           (out (clime-skill-render m))
+           (section (substring out (string-search "### `proj quick`" out))))
+      (should (clime-skill-test--opt node "--auto-paths"))
+      (should (clime-skill-test--opt node "--skip"))
+      (dolist (flag '("--table" "--csv" "--raw"))
+        (should-not (clime-skill-test--opt node flag)))
+      ;; No public mutex member left: no exclusivity line for the alias.
+      (should-not (string-search "Mutually exclusive"
+                                 (substring section 0 (or (string-search "\n### " section 1)
+                                                          (length section))))))))
+
+(ert-deftest clime-test-skill/nested-inline-command-options-projected ()
+  "Options of inline groups nested under a command's inline group project.
+Inline groups are branch nodes, so traversal must continue through them;
+the parser accepts --deep at the command's position."
+  (let* ((deep (clime-make-group
+                :name "deep" :inline t
+                :options (list (clime-make-option :name 'deep :flags '("--deep")
+                                                  :nargs 0 :help "Deep flag"))))
+         (near (clime-make-group
+                :name "near" :inline t
+                :options (list (clime-make-option :name 'near :flags '("--near")
+                                                  :nargs 0 :help "Near flag"))
+                :children (list (cons "deep" deep))))
+         (app (clime-make-app
+               :name "nest" :version "1"
+               :children (list (cons "run" (clime-make-command
+                                            :name "run" :help "Run"
+                                            :handler #'ignore
+                                            :children (list (cons "near" near)))))))
+         (policy '(:surface cli :tree-mode declaration
+                   :visibility public :value-mode static-safe))
+         (run (car (apply #'clime-contract-find app '("run") policy))))
+    ;; Discriminating fixture: the parser accepts the nested option here.
+    (should (eq t (plist-get (clime-parse-result-params
+                              (clime-parse app '("run" "--deep")))
+                             'deep)))
+    (should (equal (mapcar #'clime-option-name
+                           (apply #'clime-contract-options run policy))
+                   '(near deep)))
+    (let ((node (clime-skill-test--node
+                 (clime-skill-manifest app :command "nest") "run")))
+      (should (clime-skill-test--opt node "--near"))
+      (should (clime-skill-test--opt node "--deep")))))
+
+(ert-deftest clime-test-skill/group-inline-options-not-duplicated ()
+  "Inline groups under groups project as before: each option exactly once."
+  (let* ((m (clime-skill-manifest (clime-skill-test--projection-app)
+                                  :command "proj"))
+         (count 0))
+    (cl-labels ((walk (node)
+                  (dolist (o (plist-get node :options))
+                    (when (member "--tool-opt" (plist-get o :flags))
+                      (cl-incf count)))
+                  (mapc #'walk (plist-get node :commands))))
+      (walk (plist-get m :root)))
+    (should (= count 1))))
+
+(ert-deftest clime-test-skill/pkm-list-format-options-projected ()
+  "The pkm example's list --table/--csv mutex appears in its skill."
+  (load (expand-file-name "examples/pkm.el" clime-skill-test--root) nil t)
+  (let ((out (clime-skill-render (clime-skill-manifest pkm :command "pkm"))))
+    (should (string-search "`--table`" out))
+    (should (string-search "`--csv`" out))
+    (should (string-search "- Mutually exclusive: `--table`, `--csv`" out))))
 
 (provide 'clime-skill-tests)
 ;;; clime-skill-tests.el ends here

@@ -11,6 +11,52 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'ert)
+(require 'json)
+
+(defun clime-test-json-member (name object)
+  "Return NAME from decoded OBJECT with symbol or string JSON keys."
+  (cdr (or (assq name object) (assoc (symbol-name name) object))))
+
+(defun clime-test-json-envelope (text)
+  "Assert TEXT is one complete ok/data/error object, returning its alist.
+This reader accepts only the new default contract, with no legacy fallback."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (let* ((json-object-type 'alist) (json-false :json-false) (json-null nil)
+           (object (json-read)))
+      (should (listp object))
+      (should (equal (sort (mapcar (lambda (pair) (format "%s" (car pair))) object) #'string<)
+                     '("data" "error" "ok")))
+      (skip-chars-forward " \t\r\n")
+      (should (eobp))
+      object)))
+
+(defun clime-test-json-success-data (text)
+  "Assert a default success envelope in TEXT and return its data."
+  (let ((object (clime-test-json-envelope text)))
+    (should (eq t (clime-test-json-member 'ok object)))
+    (should-not (clime-test-json-member 'error object))
+    (clime-test-json-member 'data object)))
+
+(defun clime-test-json-error (text)
+  "Assert a default failure envelope in TEXT and return its typed error."
+  (let* ((object (clime-test-json-envelope text))
+         (error (clime-test-json-member 'error object)))
+    (should (eq :json-false (clime-test-json-member 'ok object)))
+    (should-not (clime-test-json-member 'data object))
+    (should (stringp (clime-test-json-member 'reason error)))
+    (should (stringp (clime-test-json-member 'message error)))
+    (should-not (or (assq 'code error) (assoc "code" error)))
+    error))
+
+(defun clime-test-json-only-item (text)
+  "Assert TEXT contains one emitted success item and return that item."
+  (let ((items (clime-test-json-success-data text)))
+    (should (vectorp items))
+    (should (= 1 (length items)))
+    (aref items 0)))
 
 ;;; ─── Message Capture ──────────────────────────────────────────────────
 

@@ -107,6 +107,8 @@ valid single-line scalars and never leak trailing declaration prose."
          :flags (clime-skill--sorted-flags (clime-option-flags option))
          :required (and (clime-option-required option) t)
          :help (clime-skill--first-line (clime-option-help option)))
+   (let ((negations (clime-option-negation-flags option)))
+     (when negations (list :negation-flags negations)))
    (when (clime-option-boolean-p option) (list :boolean t))
    (when (clime-option-count option) (list :count t))
    (when (clime-option-multiple option) (list :multiple t))
@@ -117,6 +119,24 @@ valid single-line scalars and never leak trailing declaration prose."
      (when env (list :env env)))
    (clime-skill--default-plist option policy)
    (when (clime-option-deprecated option) (list :deprecated t))))
+
+(defun clime-skill--primary-flag (option)
+  "Return OPTION's first long flag, or its first flag."
+  (let ((flags (clime-option-flags option)))
+    (or (cl-find-if (lambda (f) (string-prefix-p "--" f)) flags)
+        (car flags))))
+
+(defun clime-skill--render-constraint (constraint)
+  "Render manifest CONSTRAINT as a Markdown list item."
+  (let ((flags (mapconcat (lambda (f) (concat "`" f "`"))
+                          (plist-get constraint :flags) ", ")))
+    (pcase (plist-get constraint :kind)
+      ('exclusive
+       (concat "- Mutually exclusive: " flags
+               (when (plist-get constraint :required) " (one required)")))
+      ('paired
+       (concat "- Use together: " flags
+               (when (plist-get constraint :required) " (required)"))))))
 
 (defun clime-skill--project-node (entry app policy nodes)
   "Render contract ENTRY and its subtree as a manifest node."
@@ -135,6 +155,15 @@ valid single-line scalars and never leak trailing declaration prose."
            :options (mapcar (lambda (option)
                               (clime-skill--project-option option app policy))
                             (apply #'clime-contract-options node policy)))
+     (let ((constraints (apply #'clime-contract-option-constraints node policy)))
+       (when constraints
+         (list :constraints
+               (mapcar (lambda (c)
+                         (list :kind (plist-get c :kind)
+                               :flags (mapcar #'clime-skill--primary-flag
+                                              (plist-get c :options))
+                               :required (plist-get c :required)))
+                       constraints))))
      (when (clime-node-examples node)
        (list :examples (clime-node-examples node)))
      (when (clime-node-deprecated node)
@@ -322,7 +351,10 @@ fixed order.  Requiredness is rendered by the caller."
 
 (defun clime-skill--render-option (opt)
   "Render a single option manifest entry OPT as a Markdown list item."
-  (let* ((flags (mapconcat #'identity (plist-get opt :flags) ", "))
+  (let* ((negations (plist-get opt :negation-flags))
+         (flags (concat (mapconcat #'identity (plist-get opt :flags) ", ")
+                        (when negations
+                          (concat " / " (mapconcat #'identity negations ", ")))))
          (valpart (cond
                    ((plist-get opt :boolean) "")
                    ((eq (plist-get opt :nargs) :rest) " <value>...")
@@ -388,6 +420,12 @@ fixed order.  Requiredness is rendered by the caller."
       (push (concat "\nOptions:\n\n"
                     (mapconcat #'clime-skill--render-option
                                (plist-get node :options) "\n")
+                    "\n")
+            parts))
+    (when (plist-get node :constraints)
+      (push (concat "\nConstraints:\n\n"
+                    (mapconcat #'clime-skill--render-constraint
+                               (plist-get node :constraints) "\n")
                     "\n")
             parts))
     (when (plist-get node :examples)

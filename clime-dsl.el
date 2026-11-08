@@ -791,7 +791,7 @@ since output formats ARE options.
 
 Keyword arguments:
   :help STR         Help text for the flag
-  :finalize FN      Envelope function: (items retval errors) → data | nil
+  :finalize FN      Envelope: (items retval errors [result]) → data | nil
   :streaming t      Emit immediately, bypass accumulator
   :encoder FN       Data → string encoder
   :error-handler FN Error handler: (msg) → side effect
@@ -839,7 +839,8 @@ With a single function reference, passes it through:
 (defmacro clime-nil-handler (arglist-or-fn &rest body)
   "Define a command handler that always returns nil.
 Like `clime-handler', but appends nil to suppress the runner from
-encoding the return value as output.
+using the return value as output data.  Buffered finalization still runs,
+so the default JSON envelope can contain null data.
 
 With a function reference, wraps it in a lambda that discards the
 return value:

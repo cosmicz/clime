@@ -15,6 +15,6 @@
 ;;; Code:
 
 (require 'clime-make)
-(clime-run-batch clime-make)
+(clime-make-main)
 
 ;;; clime-make-main.el ends here

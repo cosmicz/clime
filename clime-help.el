@@ -413,21 +413,23 @@ Pipeline: help → choices → type → required → repeatable → env → depr
          (clime-help--first-line (or (clime-node-help cmd) ""))
          (clime-node-deprecated cmd))))
 
-(defun clime-help--format-sections (items &optional width app)
-  "Format ITEMS into nested category sections.
-ITEMS is a flat list of (CATEGORY-PATH TYPE ITEM SCOPE) from
-`clime-help--collect-items'.  Groups by top-level category (first
-path element), then by sub-category (remaining path).  Uncategorized
-options use \"Options:\", uncategorized commands use \"Commands:\".
-Sub-categories render as indented sub-headings with scope annotations
-when SCOPE is present.
-When WIDTH is non-nil, help text is wrapped to fit.
-APP is the root app, used to resolve env var names."
+(defun clime-help--partition-items (items)
+  "Partition ITEMS into ordered two-level category sections.
+ITEMS is a flat list of (CATEGORY-PATH TYPE ITEM SCOPE) as produced by
+`clime-help--collect-items'.  Return a list of (TOP-KEY . SUBS) in
+first-occurrence order.  TOP-KEY is the first category string, or
+`:options' / `:commands' for uncategorized options and commands.  SUBS
+is a list of (SUB-KEY DESC OPTS CMDS SCOPE): the root bucket (SUB-KEY
+nil) first, then sub-categories (remaining path joined with \" / \") in
+first-occurrence order.  OPTS and CMDS keep declaration order; DESC is
+the first help line of the first `:group' item in the bucket.
+
+This is the single category-grouping policy shared by CLI help and the
+`clime-invoke' command menu, so both surfaces group identically."
   (let ((top-groups (make-hash-table :test 'equal))
         (top-order '()))
-    ;; ── Partition into two-level groups ──────────────────────────────
-    ;; Each top-group is a hash: sub-key → (desc opts cmds scope)
-    ;; sub-key nil = root items in that category.
+    ;; Each top-group is (SUB-ORDER . SUB-HASH); SUB-HASH maps a sub-key
+    ;; to (desc opts cmds scope), with opts/cmds accumulated in reverse.
     (dolist (entry items)
       (let* ((path (car entry))
              (type (cadr entry))
@@ -440,21 +442,17 @@ APP is the root app, used to resolve env var names."
                        (t :commands)))
              (sub-key (when (and path (cdr path))
                         (string-join (cdr path) " / "))))
-        ;; Ensure top-group exists
         (unless (gethash top-key top-groups)
           (push top-key top-order)
-          ;; (sub-order . sub-hash)
           (puthash top-key (cons '() (make-hash-table :test 'equal))
                    top-groups))
         (let* ((tg (gethash top-key top-groups))
                (sub-hash (cdr tg)))
-          ;; Ensure sub-group bucket exists
           (unless (gethash sub-key sub-hash)
             ;; nil (root items) always first in sub-order
             (if (null sub-key)
                 (setcar tg (cons nil (car tg)))
               (setcar tg (append (car tg) (list sub-key))))
-            ;; (desc opts cmds scope)
             (puthash sub-key (list nil nil nil nil) sub-hash))
           (let ((bucket (gethash sub-key sub-hash)))
             (pcase type
@@ -466,54 +464,68 @@ APP is the root app, used to resolve env var names."
                (when (and scope (not (cadddr bucket)))
                  (setcar (cdddr bucket) scope)))
               (:command (push item (caddr bucket))))))))
-    (setq top-order (nreverse top-order))
-    ;; ── Render ───────────────────────────────────────────────────────
-    (let ((sections '()))
-      (dolist (top-key top-order)
-        (let* ((tg (gethash top-key top-groups))
-               (sub-order (car tg))
-               (sub-hash (cdr tg))
-               (header (cond
-                        ((eq top-key :options) "Options:")
-                        ((eq top-key :commands) "Commands:")
-                        (t (format "%s:" top-key))))
-               (parts (list header)))
-          (dolist (sub-key sub-order)
-            (let* ((bucket (gethash sub-key sub-hash))
-                   (desc (car bucket))
-                   (opts (nreverse (cadr bucket)))
-                   (cmds (nreverse (caddr bucket)))
-                   (scope (cadddr bucket))
-                   (rows (append (mapcar (lambda (opt)
-                                          (clime-help--option-row opt app))
-                                        opts)
-                                 (mapcar #'clime-help--command-row cmds))))
-              (if (null sub-key)
-                  ;; Root items: standard indent
-                  (progn
-                    (when desc
-                      (push (concat clime-help--indent desc "\n") parts))
-                    (push (clime-help--format-table rows width) parts))
-                ;; Sub-section: indented heading + double-indented table
-                ;; Sub-tables are indented one extra level, reduce width
-                (let* ((scope-str (if scope
-                                      (format " (%s)" (string-join scope ", "))
-                                    ""))
-                       (sub-header (format "\n%s%s%s:"
-                                           clime-help--indent sub-key scope-str))
-                       (sub-width (when width
-                                    (- width (length clime-help--indent))))
-                       (table (clime-help--indent-lines
-                               (clime-help--format-table rows sub-width)
-                               clime-help--indent)))
-                  (push sub-header parts)
+    (mapcar (lambda (top-key)
+              (let ((tg (gethash top-key top-groups)))
+                (cons top-key
+                      (mapcar (lambda (sub-key)
+                                (let ((bucket (gethash sub-key (cdr tg))))
+                                  (list sub-key
+                                        (car bucket)
+                                        (reverse (cadr bucket))
+                                        (reverse (caddr bucket))
+                                        (cadddr bucket))))
+                              (car tg)))))
+            (nreverse top-order))))
+
+(defun clime-help--format-sections (items &optional width app)
+  "Format ITEMS into nested category sections.
+ITEMS is a flat list of (CATEGORY-PATH TYPE ITEM SCOPE) from
+`clime-help--collect-items', grouped by `clime-help--partition-items'.
+Uncategorized options use \"Options:\", uncategorized commands use
+\"Commands:\".  Sub-categories render as indented sub-headings with
+scope annotations when SCOPE is present.
+When WIDTH is non-nil, help text is wrapped to fit.
+APP is the root app, used to resolve env var names."
+  (let ((sections '()))
+    (dolist (section (clime-help--partition-items items))
+      (let* ((top-key (car section))
+             (header (cond
+                      ((eq top-key :options) "Options:")
+                      ((eq top-key :commands) "Commands:")
+                      (t (format "%s:" top-key))))
+             (parts (list header)))
+        (dolist (sub (cdr section))
+          (pcase-let* ((`(,sub-key ,desc ,opts ,cmds ,scope) sub)
+                       (rows (append (mapcar (lambda (opt)
+                                               (clime-help--option-row opt app))
+                                             opts)
+                                     (mapcar #'clime-help--command-row cmds))))
+            (if (null sub-key)
+                ;; Root items: standard indent
+                (progn
                   (when desc
-                    (push (concat clime-help--indent clime-help--indent desc)
-                          parts))
-                  (push table parts)))))
-          (push (string-join (nreverse parts) "\n") sections)))
-      (when sections
-        (string-join (nreverse sections) "\n\n")))))
+                    (push (concat clime-help--indent desc "\n") parts))
+                  (push (clime-help--format-table rows width) parts))
+              ;; Sub-section: indented heading + double-indented table
+              ;; Sub-tables are indented one extra level, reduce width
+              (let* ((scope-str (if scope
+                                    (format " (%s)" (string-join scope ", "))
+                                  ""))
+                     (sub-header (format "\n%s%s%s:"
+                                         clime-help--indent sub-key scope-str))
+                     (sub-width (when width
+                                  (- width (length clime-help--indent))))
+                     (table (clime-help--indent-lines
+                             (clime-help--format-table rows sub-width)
+                             clime-help--indent)))
+                (push sub-header parts)
+                (when desc
+                  (push (concat clime-help--indent clime-help--indent desc)
+                        parts))
+                (push table parts)))))
+        (push (string-join (nreverse parts) "\n") sections)))
+    (when sections
+      (string-join (nreverse sections) "\n\n"))))
 
 (defun clime-help--collect-ancestor-options (node)
   "Collect all options from ancestors of NODE.
@@ -615,6 +627,13 @@ or bare strings.  When WIDTH is non-nil, help text is wrapped to fit."
       (when (and epilog (not (string-empty-p epilog)))
         (push (clime-help--wrap-text epilog width) sections)))
     ;; Command help footer
+    (when (and (clime-app-p node)
+               (bound-and-true-p clime-run--batch-launcher-help))
+      (push (clime-help--wrap-text
+             (format "Generated batch launcher: --timeout SECONDS before application arguments (0 < SECONDS <= %d; GNU coreutils; 5s TERM-to-KILL grace). This bounds the Emacs invocation and makes no descendant-cleanup guarantee."
+                     clime-cli-timeout-max-seconds)
+             width)
+            sections))
     (when (and (clime-branch-p node) (clime-group-children node))
       (push (format "Run \"%s COMMAND --help\" for more information on a command."
                     (string-join path " "))

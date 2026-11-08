@@ -14,6 +14,10 @@
 ;; adapter normalizes spool frames into `clime-dispatch-request' records,
 ;; dispatches through `clime-dispatch-run-request', and writes printable
 ;; response frames.  It does not depend on `clime-serve' or web-server.
+;;
+;; Frames cross the spool only through `clime-data', in both directions:
+;; files are decoded by its inert, bounded parser, never by `read', and
+;; written by its printer under `clime-spool-frame-limits'.
 
 ;;; Code:
 
@@ -21,8 +25,7 @@
 (require 'subr-x)
 (require 'clime-core)
 (require 'clime-dispatch)
-
-(defvar read-eval)
+(require 'clime-data)
 
 (defconst clime-spool-request-tag :clime/spool-request
   "Tag at the head of spool request frames.")
@@ -42,11 +45,20 @@
 (defconst clime-spool--max-id-length 128
   "Maximum length for a spool request id.")
 
+(defconst clime-spool-frame-limits
+  '(:max-bytes 16777216 :max-depth 10000 :max-nodes 1000000
+    :max-string-bytes 16777216)
+  "`clime-data' limits for one spool frame file, request or response.
+Finite bounds on v1 frames that keep the 5000-deep plain-data frames v1
+accepts.  A request file past them is a client fault; no more than
+`:max-bytes' plus one byte of any frame file is read.")
+
 (define-error 'clime-spool-error "Spool transport error")
 
 (defun clime-spool--plist-p (value)
-  "Return non-nil when VALUE is a plist."
-  (and (listp value)
+  "Return non-nil when VALUE is a plist.
+Total: an improper or circular list is not a plist and never signals."
+  (and (proper-list-p value)
        (cl-evenp (length value))
        (cl-loop for (key _val) on value by #'cddr
                 always (keywordp key))))
@@ -82,31 +94,21 @@
 
 (defun clime-spool-frame-id (frame)
   "Return best-effort safe request id from FRAME, or nil."
-  (when (and (consp frame) (clime-spool--plist-p (cddr frame)))
-    (let ((id (plist-get (cddr frame) :id)))
-      (when (clime-spool-safe-id-p id)
-        id))))
-
-(defun clime-spool--partial-id (text)
-  "Return best-effort safe request id parsed from partial frame TEXT."
-  (when (string-match ":id[[:space:]\n]+\"\\([^\"]*\\)\"" text)
-    (let ((id (match-string 1 text)))
-      (when (clime-spool-safe-id-p id)
-        id))))
+  (let ((fields (cdr-safe (cdr-safe frame))))
+    (when (clime-spool--plist-p fields)
+      (let ((id (plist-get fields :id)))
+        (when (clime-spool-safe-id-p id)
+          id)))))
 
 (defun clime-spool--validate-wire-value (value field)
-  "Signal if VALUE under FIELD is not safe spool wire data."
-  (cond
-   ((or (functionp value) (processp value) (bufferp value) (markerp value))
+  "Signal if VALUE under FIELD is not plain spool wire data.
+The data rules are the dispatch port's own
+\(`clime-dispatch--wire-data-violation'); this only maps a violation to
+`clime-spool-error' so it becomes a structured 400."
+  (when-let* ((reason (clime-dispatch--wire-data-violation value)))
     (signal 'clime-spool-error
-            (list (format "Spool request %s must not contain callable or live objects"
-                          field))))
-   ((consp value)
-    (clime-spool--validate-wire-value (car value) field)
-    (clime-spool--validate-wire-value (cdr value) field))
-   ((vectorp value)
-    (dotimes (idx (length value))
-      (clime-spool--validate-wire-value (aref value idx) field)))))
+            (list (format "Spool request %s must be plain data (%s)"
+                          field reason)))))
 
 (defun clime-spool--input-from-frame (input)
   "Convert INPUT plist into a `clime-dispatch-input'."
@@ -158,7 +160,7 @@
   "Convert dispatch RESPONSE into a readable spool response frame for ID."
   (list clime-spool-response-tag clime-spool-version
         :id id
-        :outcome (clime-dispatch-response-outcome response)
+        :outcome (clime-dispatch-frame-outcome response)
         :status (clime-dispatch-response-status response)
         :body (or (clime-dispatch-response-body response) "")
         :content-type (or (clime-dispatch-response-content-type response)
@@ -200,15 +202,34 @@
          "Spool capability rejected"
          401 'clime-spool-unauthorized)))))
 
+(defun clime-spool--reject (app response)
+  "Deliver spool RESPONSE as one rejected invocation of APP and return it."
+  (clime-dispatch-reject app response :surface 'serve :adapter 'spool))
+
+(defun clime-spool--dispatch-request (app request default-format capability)
+  "Return the dispatch response for normalized spool REQUEST against APP.
+A missing or wrong CAPABILITY is one rejected invocation before routing."
+  (if-let ((refusal (clime-spool--capability-response request capability)))
+      (clime-spool--reject app refusal)
+    (clime-dispatch-run-request
+     app request default-format
+     :policy-rejector #'clime-spool--policy-rejection)))
+
 (defun clime-spool-dispatch-frame (app frame &optional default-format capability)
-  "Dispatch readable request FRAME against APP and return a response frame."
-  (let* ((id (clime-spool-frame-id frame))
-         (request (clime-spool-request-from-frame frame))
-         (response (or (clime-spool--capability-response request capability)
-                       (clime-dispatch-run-request
-                        app request default-format
-                        :policy-rejector #'clime-spool--policy-rejection))))
-    (clime-spool-response-frame id response)))
+  "Dispatch readable request FRAME against APP and return a response frame.
+A frame that cannot become a dispatch request is a client fault: a 400
+rejection that is still one invocation with one event."
+  (let ((id (clime-spool-frame-id frame))
+        (request nil)
+        (conversion-error nil))
+    (condition-case err
+        (setq request (clime-spool-request-from-frame frame))
+      (error (setq conversion-error (error-message-string err))))
+    (clime-spool-response-frame
+     id
+     (if conversion-error
+         (clime-spool--reject app (clime-spool--rejected-response conversion-error))
+       (clime-spool--dispatch-request app request default-format capability)))))
 
 (defun clime-spool--dir (root name)
   "Return subdirectory NAME under ROOT."
@@ -298,16 +319,17 @@
    (file-name-directory target)))
 
 (defun clime-spool--atomic-write-frame (target frame)
-  "Write FRAME to TARGET via same-directory temp file plus rename."
-  (let ((tmp (clime-spool--tmp-path target)))
+  "Write FRAME to TARGET via same-directory temp file plus rename.
+FRAME is encoded by `clime-data-encode' before any file is created, so a
+refused frame (`clime-data-error') leaves nothing behind."
+  (let ((text (clime-data-encode frame :limits clime-spool-frame-limits))
+        (tmp (clime-spool--tmp-path target)))
     (unwind-protect
         (progn
           (with-temp-buffer
-            (let ((print-level nil)
-                  (print-length nil))
-              (prin1 frame (current-buffer))
-              (terpri (current-buffer)))
-            (write-region (point-min) (point-max) tmp nil 'silent))
+            (insert text "\n")
+            (let ((coding-system-for-write 'utf-8-unix))
+              (write-region (point-min) (point-max) tmp nil 'silent)))
           (rename-file tmp target t)
           target)
       (when (file-exists-p tmp)
@@ -320,7 +342,12 @@
     (unless (equal id frame-id)
       (signal 'clime-spool-error
               (list "Request filename id must match frame :id"))))
-  (clime-spool--atomic-write-frame (clime-spool--request-path root id) frame))
+  (condition-case err
+      (clime-spool--atomic-write-frame (clime-spool--request-path root id) frame)
+    (clime-data-error
+     (signal 'clime-spool-error
+             (list (format "Spool request frame is not plain data (%s)"
+                           (plist-get (cdr err) :reason)))))))
 
 (defun clime-spool-write-response-file (root id frame)
   "Write response FRAME as ID.response under ROOT atomically."
@@ -331,19 +358,33 @@
               (list "Response filename id must match frame :id"))))
   (clime-spool--atomic-write-frame (clime-spool--response-path root id) frame))
 
-(defun clime-spool--read-file-text (file)
-  "Return FILE contents as a string."
-  (with-temp-buffer
-    (insert-file-contents file)
-    (buffer-string)))
+(defun clime-spool--refusal-message (err)
+  "Return the message for `clime-data' refusal ERR of a frame file.
+The message names the reason only; it never echoes the file."
+  (let ((reason (plist-get (cdr err) :reason)))
+    (if (eq (car err) 'clime-data-limit)
+        (format "Spool frame exceeds the frame limits (%s)" reason)
+      (format "Malformed spool frame (%s)" reason))))
 
 (defun clime-spool-read-frame-file (file)
-  "Read one data frame from FILE with read-time evaluation disabled."
-  (with-temp-buffer
-    (insert-file-contents file)
-    (goto-char (point-min))
-    (let ((read-eval nil))
-      (read (current-buffer)))))
+  "Decode the one data frame in FILE with `clime-data-decode'.
+At most `:max-bytes' plus one byte of FILE is read, as UTF-8.  A storage
+failure signals `file-error'; content that is not exactly one frame
+within `clime-spool-frame-limits' signals `clime-spool-error'."
+  (let ((max-bytes (plist-get clime-spool-frame-limits :max-bytes)))
+    (with-temp-buffer
+      (insert-file-contents-literally file nil 0 (1+ max-bytes))
+      (when (> (buffer-size) max-bytes)
+        (signal 'clime-spool-error
+                (list (clime-spool--refusal-message
+                       '(clime-data-limit :reason byte-limit)))))
+      (decode-coding-region (point-min) (point-max) 'utf-8-unix)
+      (condition-case err
+          (car (clime-data-decode (current-buffer)
+                                  :limits clime-spool-frame-limits
+                                  :eof t :require-eof t))
+        (clime-data-error
+         (signal 'clime-spool-error (list (clime-spool--refusal-message err))))))))
 
 (defun clime-spool--request-files (root)
   "Return sorted complete request files under ROOT."
@@ -393,41 +434,73 @@ claimed it."
       (rename-file file quarantine t)
       quarantine)))
 
-(defun clime-spool--write-error-response (root id message &optional status error-type)
-  "Write a structured error response under ROOT when ID is safe."
+(defun clime-spool--write-response (root id response)
+  "Write RESPONSE for ID under ROOT when ID is safe.
+A storage failure after the invocation was answered is logged, never turned
+into a second response or a second event."
   (when (clime-spool-safe-id-p id)
-    (clime-spool-write-response-file
-     root id
-     (clime-spool-response-frame
-      id (clime-spool--rejected-response message status error-type)))))
+    (condition-case err
+        (condition-case data-err
+            (clime-spool-write-response-file
+             root id (clime-spool-response-frame id response))
+          ;; A response the codec refuses (say, a body past the frame
+          ;; limits) is answered as an internal fault under the same id.
+          (clime-data-error
+           (clime-spool-write-response-file
+            root id (clime-spool-response-frame
+                     id (clime-dispatch--fault-response data-err nil nil)))))
+      (error (message "clime-spool: cannot write response %s: %s"
+                      id (error-message-string err))))))
 
 (defun clime-spool--handle-processing-file
     (app root processing id default-format capability)
-  "Handle claimed PROCESSING file and return processed request id."
+  "Handle claimed PROCESSING file and return its request ID.
+ID comes from the claimed filename and is the only correlation identity:
+a sandboxed client controls the frame's contents, so a frame whose :id
+differs is rejected before dispatch, and every response for this file,
+success or error, is written under ID.  Nothing read from the frame can
+select another request's response slot."
+  ;; Classify by position: reading the claimed file is storage (an
+  ;; internal fault); its content and its conversion are the client's.
   (let ((frame nil)
-        (response nil)
-        (processed-id id))
+        (request nil)
+        (refusal nil))
     (condition-case err
-        (progn
-          (setq frame (clime-spool-read-frame-file processing)
-                processed-id (or (clime-spool-frame-id frame) processed-id)
-                response (clime-spool-dispatch-frame
-                          app frame default-format capability))
-          (clime-spool-write-response-file root processed-id response))
+        (setq frame (clime-spool-read-frame-file processing))
+      (file-error
+       (setq refusal (clime-dispatch--fault-response err nil nil)))
       (error
-       (let* ((text (condition-case nil
-                        (clime-spool--read-file-text processing)
-                      (error "")))
-              (best-id (or (and frame (clime-spool-frame-id frame))
-                           (clime-spool--partial-id text)
-                           processed-id))
-              (message (error-message-string err)))
-         (clime-spool--write-error-response
-          root best-id message 400 'clime-spool-malformed-request)
-         (clime-spool--quarantine-file root processing))))
-    (when (file-exists-p processing)
-      (delete-file processing))
-    processed-id))
+       (setq refusal (clime-spool--rejected-response
+                      (error-message-string err) 400
+                      'clime-spool-malformed-request))))
+    (unless refusal
+      (condition-case err
+          (progn
+            (when (and (consp frame)
+                       (clime-spool--plist-p (cddr frame))
+                       (not (equal (plist-get (cddr frame) :id) id)))
+              (signal 'clime-spool-error
+                      (list "Request filename id must match frame :id")))
+            (setq request (clime-spool-request-from-frame frame)))
+        (error
+         (setq refusal (clime-spool--rejected-response
+                        (error-message-string err) 400
+                        'clime-spool-malformed-request)))))
+    (if refusal
+        (progn
+          (clime-spool--write-response root id (clime-spool--reject app refusal))
+          (clime-spool--quarantine-file root processing))
+      (clime-spool--write-response
+       root id
+       (condition-case err
+           (clime-spool--dispatch-request app request default-format capability)
+         ;; Only an internal fault that escaped dispatch (under
+         ;; `debug-on-error') reaches here; dispatch already closed its
+         ;; lifecycle, so this answers 500 with no second event.
+         (error (clime-dispatch--fault-response err nil nil))))))
+  (when (file-exists-p processing)
+    (delete-file processing))
+  id)
 
 (defun clime-spool--process-request-file
     (app root request-file default-format capability)

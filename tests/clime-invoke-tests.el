@@ -1123,8 +1123,8 @@
                                :children `(("run" . ,cmd))))
          (clime-invoke--values '())
          (result (clime-invoke--run-handler app cmd '("run"))))
-    (should (= 0 (car result)))
-    (should (string-match-p "hello world" (cdr result)))))
+    (should (= 0 (clime-result-exit-code result)))
+    (should (string-match-p "hello world" (clime-dispatch-response-body result)))))
 
 (ert-deftest clime-test-invoke/run-validates-required ()
   "Missing required args produce exit code 2."
@@ -1135,8 +1135,8 @@
                                :children `(("run" . ,cmd))))
          (clime-invoke--values '())
          (result (clime-invoke--run-handler app cmd '("run"))))
-    (should (= 2 (car result)))
-    (should (string-match-p "required" (cdr result)))))
+    (should (= 2 (clime-result-exit-code result)))
+    (should (string-match-p "required" (clime-dispatch-response-body result)))))
 
 (ert-deftest clime-test-invoke/run-applies-defaults ()
   "Parse-finalize applies defaults before running handler."
@@ -1162,7 +1162,7 @@
                                :children `(("run" . ,cmd))))
          (clime-invoke--values '())
          (result (clime-invoke--run-handler app cmd '("run"))))
-    (should (= 1 (car result)))))
+    (should (= 1 (clime-result-exit-code result)))))
 
 (ert-deftest clime-test-invoke/run-help-requested ()
   "Handler signaling help-requested returns exit 0 with help text."
@@ -1176,8 +1176,8 @@
                                :children `(("run" . ,cmd))))
          (clime-invoke--values '())
          (result (clime-invoke--run-handler app cmd '("run"))))
-    (should (= 0 (car result)))
-    (should (string-match-p "Run something" (cdr result)))))
+    (should (= 0 (clime-result-exit-code result)))
+    (should (string-match-p "Run something" (clime-dispatch-response-body result)))))
 
 (ert-deftest clime-test-invoke/run-buffered-errors-exit-1 ()
   "Handler that emits buffered errors returns exit code 1."
@@ -1191,7 +1191,7 @@
           (car (clime-app-output-formats app)))
          (clime-invoke--values '())
          (result (clime-invoke--run-handler app cmd '("run"))))
-    (should (= 1 (car result)))))
+    (should (= 1 (clime-result-exit-code result)))))
 
 ;;; ─── Validation Tests ──────────────────────────────────────────────────
 
@@ -3118,6 +3118,204 @@
                  #'ignore))
         (clime-invoke app '("run") nil)
         (should loop-entered)))))
+
+;;; ─── Category Grouping ─────────────────────────────────────────────────
+;;
+;; Child commands group under their `:category' exactly as CLI help groups
+;; them (help's category path and two-level partition are reused).
+;; Headings are presentation only: every command keeps the key it had
+;; before grouping, and selecting it descends to the same node.
+
+(defun clime-test-invoke-cat--cmd (name &rest props)
+  "Return command NAME with help \"NAME help\"; PROPS pass through."
+  (apply #'clime-make-command :name name :help (format "%s help" name)
+         :handler #'ignore props))
+
+(defun clime-test-invoke-cat--app (&optional with-cli-only)
+  "Build, uncategorized, inline Tools with nested inline Extra, Deploy.
+Declaration order interleaves categories so grouping is observable.
+WITH-CLI-ONLY adds \"ops\", the sole member of category Ops, available
+only on the cli surface."
+  (let* ((extra (clime-make-group
+                 :name "extra" :inline t :category "Extra"
+                 :children (list (cons "deep" (clime-test-invoke-cat--cmd "deep")))))
+         (tools (clime-make-group
+                 :name "tools" :inline t :category "Tools"
+                 :children (list (cons "run" (clime-test-invoke-cat--cmd "run"))
+                                 (cons "extra" extra)))))
+    (clime-make-app
+     :name "demo" :version "1"
+     :children
+     (delq nil
+      (list (cons "alpha" (clime-test-invoke-cat--cmd "alpha" :category "Build"))
+           (cons "misc" (clime-test-invoke-cat--cmd "misc"))
+           (cons "tools" tools)
+           (cons "beta" (clime-test-invoke-cat--cmd "beta" :category "Build"))
+           (when with-cli-only
+             (cons "ops" (clime-test-invoke-cat--cmd "ops" :category "Ops"
+                                                     :surfaces '(cli))))
+           (cons "gamma" (clime-test-invoke-cat--cmd "gamma" :category "Deploy"))
+           (cons "old" (clime-test-invoke-cat--cmd "old" :category "Deploy"
+                                                   :deprecated "use gamma"))
+           (cons "secret" (clime-test-invoke-cat--cmd "secret" :hidden t))
+           (cons "zeta" (clime-test-invoke-cat--cmd "zeta")))))))
+
+(defun clime-test-invoke-cat--children (content)
+  "Return the child-command section of rendered CONTENT, without faces."
+  (let ((text (substring-no-properties content)))
+    (substring text (+ 2 (string-search "\n\n" text))
+               (string-search "\n\nActions" text))))
+
+(defun clime-test-invoke-cat--render (mode &optional app prefix-state)
+  "Render prepared APP (default: fixture) at root under show MODE."
+  (let ((clime-invoke--show-mode mode))
+    (clime-invoke--render-to-string
+     (clime--prepare-tree (or app (clime-test-invoke-cat--app)))
+     nil nil t nil prefix-state)))
+
+(defun clime-test-invoke-cat--child-keys (mode)
+  "Return (KEY . NAME) child actions for the fixture under show MODE."
+  (let ((clime-invoke--show-mode mode))
+    (mapcar (lambda (e) (cons (car e) (caddr e)))
+            (cl-remove-if-not (lambda (e) (eq (cadr e) :child))
+                              (clime-invoke--build-key-map
+                               (clime--prepare-tree (clime-test-invoke-cat--app)))))))
+
+(ert-deftest clime-test-invoke/category-groups-follow-help-partition ()
+  "Normal mode: first-occurrence groups, declaration order, nested sub-heading."
+  (should (equal (clime-test-invoke-cat--children
+                  (clime-test-invoke-cat--render 'normal))
+                 (concat "Build\n"
+                         "   a alpha help\n"
+                         "   b beta help\n"
+                         "\n"
+                         "Commands\n"
+                         "   m misc help\n"
+                         "   z zeta help\n"
+                         "\n"
+                         "Tools\n"
+                         "   r run help\n"
+                         "\n"
+                         "  Extra\n"
+                         "     d deep help\n"
+                         "\n"
+                         "Deploy\n"
+                         "   g gamma help\n"
+                         "   o old help (deprecated)"))))
+
+(ert-deftest clime-test-invoke/category-groups-respect-show-modes ()
+  "All mode shows hidden in its bucket; clean mode drops deprecated rows."
+  (let ((all (clime-test-invoke-cat--children
+              (clime-test-invoke-cat--render 'all)))
+        (clean (clime-test-invoke-cat--children
+                (clime-test-invoke-cat--render 'clean))))
+    (should (string-search
+             "Commands\n   m misc help\n   s secret help (hidden)\n   z zeta help\n"
+             all))
+    (should (string-search "Deploy\n   g gamma help\n   o old help (deprecated)" all))
+    (should (string-suffix-p "Deploy\n   g gamma help" clean))
+    (should-not (string-search "old help" clean))
+    (should-not (string-search "secret" clean))))
+
+(ert-deftest clime-test-invoke/category-surface-excluded-child-absent ()
+  "A cli-only command and its otherwise-empty category never reach invoke."
+  (let ((app (clime--prepare-tree (clime-test-invoke-cat--app t))))
+    ;; Discriminating fixture: CLI help does list it under Ops.
+    (should (string-match-p
+             "^Ops:\n  ops +ops help$"
+             (with-output-to-string
+               (clime-run (clime-test-invoke-cat--app t) '("--help")))))
+    (dolist (mode '(normal all clean))
+      (let* ((clime-invoke--show-mode mode)
+             (children (clime-test-invoke-cat--children
+                        (clime-invoke--render-to-string app nil nil t)))
+             (keys (clime-invoke--build-key-map app)))
+        (should-not (string-search "ops help" children))
+        (should-not (string-match-p "^ *Ops$" children))
+        (should-not (cl-find-if (lambda (e) (and (eq (cadr e) :child)
+                                                 (equal (caddr e) "ops")))
+                                keys))
+        ;; The rest of the grouping is exactly the fixture without it.
+        (should (equal children
+                       (clime-test-invoke-cat--children
+                        (clime-test-invoke-cat--render mode))))))))
+
+(ert-deftest clime-test-invoke/category-headings-consume-no-keys ()
+  "Grouping leaves every command's key exactly as allocated before grouping."
+  (should (equal (clime-test-invoke-cat--child-keys 'normal)
+                 '(("a" . "alpha") ("m" . "misc") ("r" . "run") ("d" . "deep")
+                   ("b" . "beta") ("g" . "gamma") ("o" . "old") ("z" . "zeta"))))
+  (should (equal (clime-test-invoke-cat--child-keys 'all)
+                 '(("a" . "alpha") ("m" . "misc") ("r" . "run") ("d" . "deep")
+                   ("b" . "beta") ("g" . "gamma") ("o" . "old") ("s" . "secret")
+                   ("z" . "zeta"))))
+  ;; Every rendered row's key maps to the command whose help it shows.
+  (let ((children (clime-test-invoke-cat--children
+                   (clime-test-invoke-cat--render 'normal)))
+        (keys (clime-test-invoke-cat--child-keys 'normal))
+        (rows 0))
+    (dolist (line (split-string children "\n"))
+      (when (string-match "^ +\\([a-z]\\) \\([a-z]+\\) help" line)
+        (cl-incf rows)
+        (should (equal (cdr (assoc (match-string 1 line) keys))
+                       (match-string 2 line)))))
+    (should (= rows (length keys)))))
+
+(ert-deftest clime-test-invoke/category-command-selection-descends ()
+  "Pressing a nested-category command's key enters that command, inline-free."
+  (let ((entered nil)
+        (keys (list ?d 27))
+        (orig (symbol-function 'clime-invoke--loop)))
+    (cl-letf (((symbol-function 'read-key) (lambda (&rest _) (pop keys)))
+              ((symbol-function 'display-buffer) #'ignore)
+              ((symbol-function 'clime-invoke--loop)
+               (lambda (app node path &optional at-root)
+                 (push (list (clime-node-name node) path) entered)
+                 (funcall orig app node path at-root))))
+      (let ((app (clime--prepare-tree (clime-test-invoke-cat--app))))
+        (clime-invoke--loop app app '("demo") t)))
+    (should (equal (reverse entered)
+                   '(("demo" ("demo")) ("deep" ("demo" "deep")))))))
+
+(ert-deftest clime-test-invoke/category-grouping-agrees-with-cli-help ()
+  "Invoke and CLI help show the same headings and command order."
+  (let* ((tokens
+          (lambda (text heading-re)
+            (let (out)
+              (dolist (line (split-string text "\n") (nreverse out))
+                (cond
+                 ((string-match heading-re line)
+                  (push (concat "H:" (match-string 1 line)) out))
+                 ((string-match " \\([a-z]+\\) help" line)
+                  (push (match-string 1 line) out)))))))
+         (help (with-output-to-string
+                 (clime-run (clime-test-invoke-cat--app) '("--help"))))
+         (invoke (clime-test-invoke-cat--children
+                  (clime-test-invoke-cat--render 'normal))))
+    (should (equal (funcall tokens invoke "^ *\\([A-Z][a-z]+\\)$")
+                   (funcall tokens help "^ *\\([A-Z][a-z]+\\):$")))))
+
+(ert-deftest clime-test-invoke/category-headings-dim-with-menu ()
+  "Category headings take the dimmed face when the menu is dimmed."
+  (let* ((normal (clime-test-invoke-cat--render 'normal))
+         (dimmed (clime-test-invoke-cat--render 'normal nil "-")))
+    (should (eq (get-text-property
+                 (1+ (string-search "\nBuild\n" normal)) 'face normal)
+                'clime-invoke-heading))
+    (should (eq (get-text-property
+                 (1+ (string-search "\nBuild\n" dimmed)) 'face dimmed)
+                'clime-invoke-dimmed))))
+
+(ert-deftest clime-test-invoke/uncategorized-menu-unchanged ()
+  "Without categories the menu is exactly the flat Commands list."
+  (let ((app (clime-make-app
+              :name "demo" :version "1"
+              :children (list (cons "alpha" (clime-test-invoke-cat--cmd "alpha"))
+                              (cons "beta" (clime-test-invoke-cat--cmd "beta"))))))
+    (should (equal (substring-no-properties
+                    (clime-test-invoke-cat--render 'normal app))
+                   (concat "demo v1\n\nCommands\n   a alpha help\n   b beta help"
+                           "\n\nActions\n ESC Quit    ? normal")))))
 
 (provide 'clime-invoke-tests)
 ;;; clime-invoke-tests.el ends here

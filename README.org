@@ -1,10 +1,11 @@
 #+title: clime
 #+options: toc:nil num:nil
 
-*clime* is a declarative command framework for Emacs Lisp.  Define your
-commands, options, and arguments once with a structured DSL — then
-surface them however you want: as a CLI script, interactively from
-Emacs via =clime-invoke=, or over a network via =clime-serve=.
+*clime* is a declarative command framework for Emacs Lisp.  Declare your
+commands, options, and arguments once with a structured DSL.  One
+pipeline parses, validates, and dispatches them, and the same definition
+is reachable from the shell, from inside Emacs, over HTTP, and over local
+RPC --- without writing a second command model for any of them.
 
 clime handles the plumbing: two-pass argument parsing with type
 coercion, env var resolution, and validation, auto-generated help,
@@ -19,6 +20,22 @@ Here's clime's own build tool, ~clime-make~ (built with clime):
 And from the command line — same definition, two surfaces:
 
 [[file:.github/assets/cli-help.png]]
+
+* At a glance
+
+One ~clime-app~ drives every entry below; each row links to its section.
+
+| Kind        | Entry point                                    | What you get                                                                                       | Limits                                                       |
+|-------------+------------------------------------------------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------|
+| Surface     | [[*CLI (~clime-run-batch~)][CLI]] (~clime-run-batch~)       | A shell command with parsing, validation, help and output formats                                  |                                                              |
+| Surface     | [[*Interactive (~clime-invoke~)][Interactive]] (~clime-invoke~)     | A ~read-key~ menu inside Emacs, generated from the same tree                                       |                                                              |
+| Surface     | [[*Server (~clime-serve~)][HTTP server]] (~clime-serve~)       | URL paths route to commands; responses use the active output format                                | Requires the vendored ~web-server~ fork                      |
+| Surface     | [[*Local RPC: dispatch, pipe and file spool][Local RPC]] (~clime-pipe~, ~clime-spool~)        | Readable Lisp request/response frames over a stream or a spool directory, through ~clime-dispatch~ | ~clime-spool~ is source-only: not in the single-file bundle  |
+| Projection  | [[*Help][Help]] (~--help~)                                | Usage, options and commands at every level                                                         |                                                              |
+| Projection  | [[*Introspection][HTTP introspection]] (~/_api/commands~)          | Structured command metadata from a running server                                                  | Serve surface only                                           |
+| Projection  | [[*Exporting an Agent Skill (~skill~)][Agent Skill]] (~clime-make skill~)        | A provider-neutral ~SKILL.md~ package for coding agents                                            |                                                              |
+| Observation | [[*Correlated lifecycle telemetry][Telemetry]] (~:on-lifecycle~, ~clime-telemetry~) | Correlated start/terminal events; metadata-only JSONL and ELD sinks                                | Opt-in                                                       |
+| Engine      | [[*MCP protocol engine (~clime-mcp~)][MCP engine]] (~clime-mcp~)            | The MCP tools protocol: initialization, ~tools/list~, ~tools/call~                                 | An engine, not a server: no transport, no command projection |
 
 * Getting Started
 
@@ -132,6 +149,101 @@ make dist
 cp dist/clime.el /path/to/myapp/
 #+end_src
 
+** Install the Clime CLI into an owned prefix
+
+From a source checkout, initialize the pinned HTTP dependency, then use Clime's
+own =mk/install.mk= installer:
+
+#+begin_src bash
+make submodules
+make install PREFIX="$HOME/.local"
+make verify-install PREFIX="$HOME/.local"
+# To remove that installation:
+make uninstall PREFIX="$HOME/.local"
+#+end_src
+
+The default =PREFIX= is =$HOME/.local= for Clime itself.  An environment or
+command-line =PREFIX= overrides this default.  =BINDIR= defaults to
+=PREFIX/bin= and =DATADIR= to =PREFIX/share=; explicit overrides are supported
+on all three targets.  The executable link is =PREFIX/bin/clime= and the
+managed runtime is =DATADIR/clime=.  Ordinary =make= still compiles the source.
+Missing installer metadata, helper, fragment or declared dependency refuses
+instead of publishing an incomplete runtime.  Installation uses this checkout's
+launcher generator and the selected =EMACS=; the launcher resolves =emacs= from
+=PATH=, which must select the same executable during install and verification.
+
+The installed entry requires the =clime-make= library and calls
+=clime-make-main= once.  Requiring the library alone never dispatches.  The
+closure includes all 22 framework libraries, the two runtime files from
+=lib/web-server= and their license resources; the standalone main script and
+tests are excluded.  The shared helper compiles the declared modules in its
+isolated stage and records the published files in =.clime-install-manifest=.
+
+Installed =clime init= and =clime quickstart= make generated apps depend on
+this installed prefix: their launcher load paths refer to its framework
+libraries.  Moving or uninstalling the prefix can break those apps.  Use the
+existing bundle/standalone workflow when distributing an app that must carry
+its own framework.  =clime serve= and =clime skill= also use the installed
+closure, without needing the source checkout.
+
+Uninstall checks ownership, then removes the matching executable link and the
+entire marker-owned managed runtime.  Extra files placed inside that runtime
+are removed too; unrelated prefix siblings remain.  Foreign launchers and
+unmarked runtime directories refuse rather than being overwritten or deleted.
+
+** Owned-prefix install for Clime applications
+
+Applications that vendor Clime can include =mk/install.mk= and declare the
+runtime they own.  The include supplies =install=, =verify-install=, and
+=uninstall=; consumers supply metadata only:
+
+#+begin_src makefile
+APP := myapp
+ENTRY := myapp-cli.el
+FEATURE := myapp-cli
+ENTRY_FUNCTION := myapp-cli-main
+MODULES := myapp-cli.el myapp-core.el $(filter-out %-test.el %-tests.el lib/clime/clime-make.el lib/clime/clime-make-main.el lib/dorg/dorg-test%.el,$(wildcard lib/clime/*.el) $(wildcard lib/clime/lib/web-server/*.el) $(wildcard lib/dorg/*.el))
+LIB_DIRS := lib/clime lib/clime/lib/web-server lib/dorg
+RESOURCES := LICENSE lib/clime/LICENSE lib/clime/lib/web-server/COPYING
+INSTALL_SMOKE := --help
+include lib/clime/mk/install.mk
+#+end_src
+
+The fragment stages only the declared closure, byte-compiles that stage with
+the Emacs used by the generated launcher, runs its smoke command in an
+isolated HOME, and then atomically publishes one marked =DATADIR/APP= runtime
+and one =BINDIR/APP= symlink.  It never invokes the consumer's =clean=,
+=clean-elc=, =lint=, or test targets.  A regular or unowned destination is a
+refusal, not an overwrite; =uninstall= removes only the matching marked
+runtime and launcher.  If its launcher was deleted or replaced manually,
+=uninstall= refuses rather than guessing ownership; restore the matching
+launcher or remove the owned runtime through the managed lifecycle first.
+
+The source trampoline exists only to establish the owned load paths and load
+the compiled feature.  It invokes =ENTRY_FUNCTION= exactly once.  All
+declared application/dependency/resource paths must resolve inside the owned
+runtime; Emacs standard libraries come from the launcher Emacs itself.
+Ambient packages, checkout paths, user configuration, and =EMACSLOADPATH=
+are not part of the installed closure.  Neither is native code: the launcher
+sets =load-no-native= before its first load path, so an =.eln= that an
+interactive Emacs compiled from the installed runtime into the user's
+eln-cache never replaces the installed bytecode.  The setting covers every
+later =load= and =require= in the launcher process, so Emacs libraries
+loaded after startup also run their =.elc= rather than a cached =.eln=, or a
+system =.eln= on builds that ship one.  It does not cover native functions
+already dumped into Emacs, an explicit =(load "FILE.eln")=, an application
+that rebinds =load-no-native=, or child Emacs processes the application
+starts.  =LIB_DIRS= declares load roots only;
+every application and dependency module must be declared in =MODULES=, while
+=MODULES= plus =RESOURCES= is the exact staged closure.  A missing declared
+dependency file makes the install smoke fail.  The generated manifest records
+that staged inventory for comparison with the declared closure.  Every
+directory containing a declared =MODULES= path must also appear in =LIB_DIRS=.
+Dependency globs must use path-anchored patterns or explicit exclusions: GNU
+make =filter-out= matches each complete path, so =%-test.el= alone does not
+exclude a path such as =lib/dorg/dorg-test-job.el=.  Compare the staged
+manifest with the intended declared closure after install.
+
 * Concepts
 
 ** App tree
@@ -217,6 +329,11 @@ directly with ~=X~ (completing-read for choices, read-string for
 counts).  Leaf commands show a "Run" action (~RET~) that collects
 values, calls ~clime-run~, and displays output.
 
+Child commands are listed under their ~:category~ headings, in the same
+groups and order as ~--help~ (a category on an inline group applies to
+its children); uncategorized commands stay under "Commands".  Headings
+take no keys, so each command keeps its key.
+
 Inline validation highlights invalid parameters as you set them.
 Prefix keys (~-~ / ~=~) re-render the buffer with dimmed non-option
 keys for visual feedback.
@@ -236,9 +353,18 @@ Use ~:key~ to override auto-assigned keys:
 #+begin_src emacs-lisp
 (let ((result (clime-invoke my-app)))
   (plist-get result :params)  ;; final parameter values
-  (plist-get result :exit)    ;; handler exit code (nil if user quit)
-  (plist-get result :output)) ;; handler output string (nil if user quit)
+  (plist-get result :exit)    ;; CLI exit code (nil if no handler ran)
+  (plist-get result :output)  ;; handler output string (nil if no handler ran)
+  (plist-get result :result)  ;; canonical result (nil if no handler ran)
+  (plist-get result :outcome) ;; e.g. completed, not-found, partial
+  (plist-get result :value)   ;; semantic value
+  (plist-get result :value-p) ;; non-nil when a value is present, even nil
+  (plist-get result :error))  ;; typed error plist, or nil
 #+end_src
+
+Every return carries all of these keys; when the user quits or declines,
+the result keys are present and nil.  In the menu, a failed run shows its
+outcome and typed error message.  See [[*Results and typed errors (~clime-result~)]].
 
 *** Programmatic invocation (~:ask~, ~:immediate~)
 
@@ -320,6 +446,16 @@ GET /db/migrate?dry-run&limit=100
 POST /db/seed  { "file": "data.sql" }
 #+end_src
 
+The path and query are split on their raw ~/~, ~&~ and ~=~ first, then each
+part is percent-decoded once and must be valid UTF-8, so handlers receive
+text and an encoded delimiter stays inside its value.  In the query ~+~ is
+a space; in a path it stays literal.  A malformed escape or invalid UTF-8
+is answered with 400 after authentication.  An ~:auth~ predicate receives
+the raw ~:path~, for exact raw allowlists, and the decoded ~:segments~ (read
+only) for logical-path policy, plus ~:url-error~ when the URL was refused.
+Form-encoded and multipart body values keep web-server's own decoding and
+are not checked as UTF-8.
+
 *** HTTP adapter policies
 
 HTTP adapter policies restrict the request boundary before a handler
@@ -341,14 +477,25 @@ same-origin.
 *** Response mapping
 
 Handler output is captured (same as ~clime-invoke~) and returned as
-the response body.  Exit codes map to HTTP status:
+the response body.  The HTTP status is a function of the command's
+outcome, never of its CLI exit code, so two failures that share CLI exit 1
+can answer different statuses:
 
-| Exit code | Status | Meaning                 |
-|-----------+--------+-------------------------|
-|         0 |    200 | Success                 |
-|         2 |    400 | Usage error (bad input) |
-|         1 |    500 | Handler error           |
-| unknown path |  404 | Route not found         |
+| Outcome                    | Status | CLI exit |
+|----------------------------+--------+----------|
+| ~completed~, help, version |    200 |        0 |
+| ~partial~                  |    200 |        1 |
+| ~usage-error~              |    400 |        2 |
+| ~rejected~                 |    403 |        1 |
+| ~not-found~                |    404 |        1 |
+| ~no-handler~               |    404 |        0 |
+| ~runtime-error~            |    500 |        1 |
+| ~indeterminate~            |    500 |        1 |
+
+An unknown HTTP path is ~not-found~ (404); on the CLI an unknown command
+is a usage error.  Adapter decisions keep their own status: authentication (401) and HTTP
+policy rejections (405, 413, 415, 400, 403) are answered before the
+handler runs.  See [[*Results and typed errors (~clime-result~)]].
 
 *** Path suffix format selection
 
@@ -385,17 +532,65 @@ Output uses ~clime-out~, so the active output format drives encoding.
 
 *** Dependencies
 
-~clime-serve~ requires [[https://github.com/eschulte/emacs-web-server][web-server]] (Eric Schulte, GPLv3) for the
-network layer.  It is included as a git submodule under
-~lib/web-server/~.  After cloning, initialize it with:
+~clime-serve~ requires the [[https://github.com/cosmicz/emacs-web-server][cosmicz/emacs-web-server]] fork of
+[[https://github.com/eschulte/emacs-web-server][web-server]] (Eric Schulte, GPLv3) for the network layer, at commit
+~6f962b8a466d62c057d5e52e302d3186e0042f71~ for this release.
+Upstream web-server, including the MELPA package,
+lacks the request accessors Clime uses, and a server refuses to start
+with an error naming them, even when that web-server was loaded first.
+The fork is included as a git submodule under ~lib/web-server/~, and
+~make install~ ships it with the installed CLI.  After cloning,
+initialize it with:
 
 #+begin_src sh
 git submodule update --init
 #+end_src
 
-Or use ~make submodules~.  ~clime-serve~ auto-adds
-~lib/web-server/~ to the load-path at require time, so no manual
-configuration is needed beyond initializing the submodule.
+Or use ~make submodules~.  When a server starts, ~clime-serve~ adds the
+~lib/web-server/~ directory next to its own source file to the
+load-path, so no manual configuration is needed beyond initializing the
+submodule --- including under a built ~clime-make~.  If web-server
+cannot be found, starting a server fails with a message saying how to
+provide it.
+
+The single-file bundle and ~package-vc-install~ do not include the fork:
+the bundle does not contain web-server, and package-vc does not fetch
+submodules.  To serve from either, install the fork too, for example with
+~package-vc-install~'s revision argument (Emacs 29+):
+
+#+begin_src emacs-lisp
+(package-vc-install "https://github.com/cosmicz/emacs-web-server"
+                    "6f962b8a466d62c057d5e52e302d3186e0042f71")
+#+end_src
+
+Alternatively, add a checkout of that revision with ~-L~.  If upstream
+web-server is already loaded, start a fresh Emacs process after installing
+the fork.  Changing ~load-path~ does not replace an already loaded package.
+
+
+** Request framing limits
+
+The HTTP listener defaults to ~127.0.0.1:8080~.  An explicit wider ~:host~
+exposes the request-framing path before authentication.  The pinned web-server
+captures byte ceilings of 8 MiB per body and 64 KiB per header block, a fixed
+30-second framing interval, and a cap of 16 incomplete sockets (including
+accepted peers that send no bytes).  Defaults retain at most
+~16*(8388608+65536)=135266304~ pending-string octets (129 MiB), plus metadata
+and socket/OS storage.  This bounds framing state only; deferred, streaming,
+WebSocket and kernel-backlog lifetimes are outside the cap.
+
+Expiry is lazy: quiet peers are not promised an autonomous close at 30 seconds.
+Later input checks the frozen first-input deadline; later accepts reclaim
+expired incomplete peers against admission time before first input and the
+first-input timestamp afterward.  Slow input never renews that deadline.  A
+full cap silently refuses new peers until a slot is released or expires
+against its applicable timestamp, at most one interval after admission or
+first input.  No activity means no timed cleanup; EOF and stop still release.
+
+Transport framing refusals (~400/408/413/431/501~) and cap refusal do not call
+authentication or the application.  Complete admitted bodies reach raw auth
+first (~401~); for authorized requests oversized malformed JSON gives ~413~,
+while in-limit malformed JSON gives ~400~.  Other policy precedence is kept.
 
 ** Local RPC: dispatch, pipe and file spool
 
@@ -410,6 +605,13 @@ do not evaluate requests or require ~web-server~. Both currently dispatch on
 the ~serve~ surface, so a command limited to ~cli~ is unavailable to them.
 Request IDs correlate responses; the frame's ~:status~, ~:outcome~ and
 ~:error-type~ distinguish a completed command from a refusal or failure.
+Frames keep their original outcome vocabulary: help and version requests
+are reported as ~completed~, while ~partial~ and ~indeterminate~ appear only
+for commands that report those outcomes, or for a fault after a handler
+began.  A frame that cannot be read or
+turned into a request is a client fault (~rejected~, 400); an internal fault
+is ~runtime-error~ (500).  Every frame, refused or not, is one invocation
+with exactly one terminal event.
 
 #+begin_src emacs-lisp
 (require 'clime-pipe)
@@ -434,7 +636,18 @@ calling ~clime-spool-wait-for-response~. A separate worker can instead run
 Spool frames use ~:clime/spool-request~ rather than ~:clime/pipe-request~.
 An optional worker ~:capability~ must match the request's
 ~:auth (:capability VALUE)~; it does not replace filesystem permissions.
-Keep the spool root private to the intended participants.
+Keep the spool root private to the intended participants.  The worker
+answers a claimed request only under its request filename id: a frame
+whose ~:id~ differs is rejected with a 400 and quarantined, and so is an
+unreadable file, whatever its text claims.
+
+Request values, input metadata, request metadata and auth must be
+plain data --- conses, vectors, hash-tables using ~eq~, ~eql~ or ~equal~,
+numbers, strings without text properties, non-callable symbols and
+bool-vectors, as a tree.  Callables, records, char-tables, propertized
+strings, live objects, custom-test hash-tables and shared or circular
+structure are rejected with a 400 by both transports and the dispatch
+port.
 
 [[file:examples/transports.el][The transport example]] declares one command with explicit surface eligibility
 and invokes it through both adapters. It starts no service and removes only
@@ -484,8 +697,8 @@ the engine to ignore ~params.task~ and execute ~tools/call~ normally.
 ** Hot-reload (~clime-reload~)
 
 ~clime-reload~ force-reloads all clime modules in dependency order,
-including ~clime.el~ itself and optional modules (~clime-invoke~,
-~clime-make~, ~clime-serve~) if already loaded.  Clears and reapplies
+including ~clime.el~ itself and every optional clime module that is
+already loaded.  Clears and reapplies
 face specs so ~defface~ changes take effect.  Useful during
 development to pick up changes without restarting Emacs.
 
@@ -615,6 +828,12 @@ level.  Both the group prefix and the short form work:
 In ~--help~, inline group children appear at the parent level.  The
 group name itself is hidden from the command listing.  If a parent has
 its own child with the same name, the parent's child takes priority.
+
+Usage lines omit inline group names, because the parser never requires
+them: help for ~add~ prints ~Usage: myapp add <name>~ whether it was
+requested as ~add --help~ or ~repo add --help~, and help on the inline
+group itself prints ~Usage: myapp COMMAND~.  A group's ~:category~ still
+heads its children in the command listing.
 
 *** Invocable groups
 
@@ -1005,6 +1224,13 @@ Use ~-~ as an argument value to read from stdin:
 echo "World" | ./greet.el hello -
 #+end_src
 
+The ~init --client~ wrapper reads piped stdin to EOF before it
+dispatches, so the command starts only after the writer finishes, and
+waits indefinitely on a pipe that never closes.  It does so whenever an
+argument is ~-~ or ~--NAME=-~, even one the parser treats as literal text
+(after ~--help~, after ~--~, or an unknown option); without such an
+argument it leaves stdin unread.
+
 ** Parsing & Validation
 
 The value pipeline and validation stages apply uniformly across all
@@ -1057,7 +1283,7 @@ value regardless of source.
     :help "Output format")
 
   ;; Choice — mixed types, first match wins
-  (clime-opt timeout ("--timeout") :type '(choice (integer :min 0) (const "off"))
+  (clime-opt wait ("--wait") :type '(choice (integer :min 0) (const "off"))
     :help "Timeout in seconds or \"off\"")
   #+end_src
 
@@ -1070,7 +1296,7 @@ value regardless of source.
   Options:
     --port VALUE      Listen port (integer 1–65535)
     --format VALUE    Output format [choices: json, csv, table]
-    --timeout VALUE   Timeout in seconds or "off" (integer ≥0|"off")
+    --wait VALUE      Timeout in seconds or "off" (integer ≥0|"off")
   #+end_example
 
   In ~clime-invoke~, the type description is prepended to help text
@@ -1522,10 +1748,57 @@ format:
   (clime-out '((name . "bar") (status . "err")) :text "bar  err"))
 #+end_src
 
-In text mode, the ~:text~ string is emitted (with newline).  In JSON
-mode, items accumulate --- multiple items become a JSON array, a single
-item is a bare object, wrapped in a ~{success, data}~ envelope.  Errors
-reported via ~clime-out-error~ take priority over items at finalize time.
+In text mode, the ~:text~ string is emitted (with newline).  Default
+buffered JSON emits exactly one object with three members:
+
+#+begin_src json
+{"ok":true,"data":{"name":"foo"},"error":null}
+{"ok":false,"data":null,"error":{"reason":"clime-usage-error","message":"Missing name"}}
+#+end_src
+
+These are separate success and failure examples.  An invocation emits
+one of them, followed by a newline.  There is no ~success~ alias or
+~error.code~: native CLI exit status is 0 iff ~ok~ is true, 2 for usage
+errors, and 1 for other failures.  Partial results are failures too;
+their default envelope has ~data:null~.  The canonical result supplies
+the outcome and typed error; error message text never classifies it.
+
+Emitted ~clime-out~ items always become an array under ~data~, including
+a single item.  They retain emission order and override a handler return
+value without merging with it.  Without items, ~data~ is the return value.
+An empty handler or no-handler success emits ~data:null~, never silence.
+List commands return ~[]~ for zero rows; ~nil~ means null, and Clime does
+not infer list semantics from the command name.  Objects, arrays, lists,
+scalars and false retain the encoder's normal representation.  Returning
+an object that already has ~ok/data/error~ nests it under ~data~; Clime
+does not recognize or pass through envelope-shaped application data.
+
+Failures discard buffered items and returned data.  ~error~ contains
+~reason~, ~message~, and ~details~ only when details is non-nil; absent
+and nil details are omitted, never ~details:null~.  Details at most 4096
+UTF-8 JSON bytes are retained whole.  Larger values are replaced whole
+with ~{"truncated":true,"encoded-bytes":N}~, not cut off.  Otherwise
+validated data that cannot be JSON-encoded becomes ~{"unavailable":true}~.
+This bounds emitted details, not handler memory or computation.
+
+Typed reasons are stable: application ~:reason~ symbols and the documented
+~clime-*~ defaults are the contract.  Condition-symbol reasons are best-effort
+for untyped Lisp errors (for example ~wrong-type-argument~), and can change
+with implementation.  Callers branch on ~ok~ first, then a known stable
+~reason~; they must not parse human messages as error codes.
+
+With the default buffered format, parse/setup/config/handler failures
+also use this envelope.  The usage hint and ordinary ~message~ diagnostics
+go to stderr.  ~--json --help~ and ~--json --version~ emit successful
+envelopes with their existing text under ~data~; text mode still prints
+human help/version directly.
+
+HTTP command and injected ~_api/meta~ / ~_api/commands~ bodies, and explicit
+JSON pipe/spool handler bodies, inherit this default.  HTTP status and
+pipe/spool frames remain adapter-owned; adapter-generated authentication,
+policy and route-error bodies keep their own projection.  The MCP session
+engine does not call this finalizer or supply a command bridge, so its
+JSON-RPC and CallToolResult objects keep their protocol schemas.
 
 The output API:
 
@@ -1576,6 +1849,28 @@ The finalize function receives ~(items retval errors)~ where ~items~ is
 the list of accumulated ~clime-out~ calls, ~retval~ is the handler's
 return value, and ~errors~ is a list of error strings (may be nil).
 
+A finalizer that accepts four arguments also receives the canonical
+result (a ~clime-dispatch-response~, borrowed and read-only) before
+rendering, so it can tell an
+absent value from a ~nil~ one or expose a typed error's reason and details.
+Only a fixed fourth parameter opts in; ~&rest~ finalizers keep the
+three-argument call:
+
+#+begin_src emacs-lisp
+(clime-output-format json ("--json")
+  :finalize (lambda (_items retval _errors result)
+              `((present . ,(if (clime-dispatch-response-value-p result)
+                                t :json-false))
+                (value . ,retval))))
+#+end_src
+
+JSON values follow the encoder's conventions: ~nil~ is ~null~,
+~:json-false~ is ~false~, ~[]~ is an empty array and an empty hash-table
+is an empty object.  An absent key is omitted, and the default finalizer
+renders a ~nil~ value and an absent value the same way (~data:null~).  Send
+opaque identifiers that may exceed 2^53 as strings: Clime emits integers
+exactly, but JavaScript clients cannot read such numbers losslessly.
+
 **** Streaming (NDJSON)
 
 For streaming output, set ~:streaming~ on the format.  This bypasses
@@ -1588,6 +1883,25 @@ line immediately:
 
 Handlers can also call ~clime-out-emit~ explicitly to bypass the
 accumulator in a non-streaming format.
+
+**** Explicit output bypasses
+
+The one-object guarantee binds the default buffered format.  The following
+choices explicitly own or bypass output, and cannot claim that guarantee:
+
+- A custom ~:finalize~ owns its output; Clime does not wrap it again.
+  Existing three-argument and fixed/optional four-argument finalizers and
+  variadic callbacks keep their documented calling convention.
+- An explicitly returned pre-rendered typed ~:body~ is emitted verbatim.
+- ~clime-out-emit~ writes immediately, and direct ~princ~ writes arbitrary
+  stdout.  Neither is captured or decoded into the default envelope.
+- A custom ~:error-handler~ retains its boundary-error callback contract:
+  a usage error with a path calls it twice, with the message and then the
+  ~Try '... --help'~ hint.  The default callback's stderr hint rule does
+  not redirect a custom callback.  A custom finalizer owns buffered handler
+  completion; pre-handler errors retain that existing callback boundary.
+- Explicit streaming/NDJSON formats retain their streaming error callback.
+  An error never switches them to buffered default finalization mid-stream.
 
 **** Legacy: ~:json-mode~
 
@@ -1637,6 +1951,54 @@ absent --- useful for negatable flags:
   (my-other-function (clime-params-plist ctx 'package 'force)))
 #+end_src
 
+*** Results and typed errors (~clime-result~)
+
+Every invocation produces one canonical result: an outcome, an optional
+value and an optional typed error.  The CLI exit code, the HTTP status
+and the programmatic ~clime-invoke~ return are each derived from it (see
+[[*Response mapping]]).  A handler that returns a value, calls
+~clime-out-error~ or signals an ordinary error behaves as it always has.
+
+To report a specific failure, signal one of these conditions with a
+message and an optional plist:
+
+#+begin_src emacs-lisp
+(signal 'clime-not-found
+        (list "No such note" :reason 'note-missing
+              :details '((id . "9007199254740993"))))
+#+end_src
+
+| Condition             | Outcome         | Status |
+|-----------------------+-----------------+--------|
+| ~clime-usage-error~   | ~usage-error~   |    400 |
+| ~clime-not-found~     | ~not-found~     |    404 |
+| ~clime-rejected~      | ~rejected~      |    403 |
+| ~clime-indeterminate~ | ~indeterminate~ |    500 |
+
+The signal data is ~(MESSAGE . PLIST)~.  ~:reason~ is a stable symbol for
+clients (it defaults to the condition) and ~:details~ must be plain data.
+Malformed data --- a non-string message or non-data details --- is treated
+as a handler bug: a ~runtime-error~ of type ~clime-result-invalid~, never a
+404 or 403.  Use ~clime-indeterminate~ only when the effect of the command
+may or may not have happened.
+
+To return an outcome together with a value, return ~clime-result~:
+
+#+begin_src emacs-lisp
+(clime-handler (ctx)
+  (clime-result 'partial
+                :value '((ok . ["a"]) (failed . ["b"]))
+                :reason 'source-failed
+                :message "1 of 2 sources failed"))
+#+end_src
+
+The value is rendered exactly as a plain return would be; the typed
+error travels on the result and the invocation event.  Failure outcomes
+require ~:message~, and ~partial~ requires ~:value~.  A failure returned
+without a value renders like the equivalent signal.  A handler result
+cannot set adapter-owned fields (format, content type, status, metadata
+or an exit code); one that tries fails as ~clime-result-invalid~.
+
 *** Void handlers (~clime-nil-handler~)
 
 Handlers that perform side effects but don't produce output data must
@@ -1674,7 +2036,7 @@ Each hook receives a single ~clime-invocation-event~ struct.  Fields
 | ~app~                | the root ~clime-app~                                       |
 | ~surface~            | ~cli~, ~serve~, ~invoke~, or ~run-from-values~            |
 | ~invocation-id~      | opaque ID shared by lifecycle start and terminal records    |
-| ~phase~              | ~completed~, ~no-handler~, ~help~, ~version~, ~usage-error~, ~runtime-error~, ~not-found~, ~rejected~, or lifecycle-only ~started~/~aborted~ |
+| ~phase~              | the result outcome: ~completed~, ~partial~, ~no-handler~, ~help~, ~version~, ~usage-error~, ~not-found~, ~rejected~, ~runtime-error~, ~indeterminate~; or lifecycle-only ~started~/~aborted~ |
 | ~observer~           | ~self~ for application-process observations; ~parent~ for supervisor records |
 | ~argv~               | raw argv list (CLI surface; nil elsewhere)                 |
 | ~path~               | node-name path from root to command, when known             |
@@ -1686,10 +2048,11 @@ Each hook receives a single ~clime-invocation-event~ struct.  Fields
 | ~handler-invoked-p~  | non-nil once handler execution began                        |
 | ~execution-duration~ | handler/output seconds, or nil when no handler ran          |
 | ~returned-p~         | non-nil when the handler returned normally, including nil   |
-| ~return-value~       | raw final handler value before output formatting            |
+| ~return-value~       | final handler value before output formatting; for a returned ~clime-result~, its value |
 | ~adapter~            | ~http~, ~pipe~, ~spool~, ~mcp~, or nil                    |
 | ~response-status~    | final adapter response status, or nil                       |
-| ~exit-code~          | 0 success / 1 runtime error / 2 usage error                 |
+| ~exit-code~          | CLI projection of the outcome: 0 success, 2 usage error, otherwise 1 |
+| ~result~             | the canonical result (~clime-dispatch-response~), borrowed  |
 | ~error-type~         | error signal symbol, when failed                            |
 | ~error-message~      | error message string, when failed                           |
 | ~start-time~         | invocation start (~float-time~)                             |
@@ -1764,10 +2127,15 @@ dispatch request receives a fresh ID:
  lifecycle-file invocation-id nil 'SIGKILL)
 #+end_src
 
-The generated Clime shebang uses ~exec emacs --batch~, so an app launched
-through its own shebang has no surviving parent to do this automatically.
-Parent-observed exits require an external
-supervisor; worker supervision remains [[bd:clime-u05a]].  Stdout/stderr
+The generated Clime shebang uses ~exec~, optionally through GNU timeout,
+so an app launched through its own shebang has no Clime-aware parent to
+record a timeout.  TERM expiry may produce the existing self-observed
+~aborted~ terminal; forced KILL leaves an unmatched start.  The child
+cannot identify the origin of a signal and does not label it ~timeout~.
+Invalid launcher arguments (status 2) and a missing GNU timeout (125)
+refuse /before Emacs starts/: neither invocation nor lifecycle hooks run,
+and no event sink receives a record.  Parent-observed exits require an
+external supervisor; clime does not provide worker supervision.  Stdout/stderr
 capture, storage, digests, and log paths are explicitly out of scope.
 
 For local operational telemetry that does not need user input, require the
@@ -1835,7 +2203,7 @@ keys, or personal data.  The result-aware fixed schema deliberately does not
 redact them.  Use the metadata-only ~clime-telemetry-append-jsonl~ API when
 these values are not required, or write a project-specific ~:on-invocation~
 projector.  Configurable field selection, projectors, and redaction policies
-are tracked by [[bd:clime-e5wm]].
+are not provided yet.
 
 **** Recipe: JSONL audit logging
 
@@ -2108,6 +2476,76 @@ Re-running ~init~ on a file that already has a clime shebang updates
 it in place.  ~init~ refuses to overwrite a non-clime shebang (use
 ~--force~) or to downgrade a newer shebang format version.
 
+*** Opt-in launcher timeout
+
+Generated batch launchers and the shared prefix installer accept a bound
+before /all/ application arguments:
+
+#+begin_src bash
+./myapp.el --timeout 60 command --option value
+./myapp.el --timeout=0.5 command
+#+end_src
+
+There is no default and no timeout environment variable.  With no leading
+timeout option, the launcher executes Emacs directly and does not search
+for a timeout utility.  Already-generated scripts need ~clime-make init~
+regeneration; installed apps need reinstalling with the updated shared
+installer.  Updating the Clime library alone does not update a launcher.
+Only a current generated batch entry advertises this option in root help;
+library, request, client and legacy-launcher help retain their own surfaces.
+
+Only the first argument may be ~--timeout SECONDS~ or ~--timeout=SECONDS~.
+Seconds must be decimal seconds in ~0 < SECONDS <= 31536000~, for example
+~1~ or ~0.5~.  This common ceiling prevents GNU timeout's native timer
+backend from warning and proceeding without a timer on oversized values.
+The launcher checks it before probing the tool or loading the app,
+including fractions above the ceiling and numbers with leading zeros.
+Inputs outside the supported range refuse with status 2:
+missing/empty values, zero, signs, exponent/unit syntax, infinity, and
+immediately repeated timeout options refuse with status 2 before app load.
+~./myapp.el -- --timeout 5~ forwards the literal terminator and arguments
+unchanged.  After the first application argument, ~--timeout~ belongs to
+the application's parser.  For example ~pkm install foo --timeout 12~
+keeps its network-timeout meaning; ~pkm --timeout 10 install foo~ applies
+the launcher bound.  Root application flags named ~--timeout~ (including
+aliases and options promoted from inline groups) now refuse at app
+construction; rename a root flag or put it on a subcommand.
+
+Install GNU coreutils and put ~gtimeout~ or ~timeout~ on PATH.  The launcher
+tries those names in that order and accepts only a utility identifying
+itself as GNU coreutils.  With a requested bound, a missing/unsupported
+tool refuses with status 125 and an installation diagnostic before Emacs
+starts.  Child locale variables are preserved; the launcher sets no
+~LC_*~ values.  GNU duration rejection is non-success before app execution.
+
+GNU timeout supervises Emacs startup, pre-load evals, app load, parsing,
+handler execution and output.  The shell bootstrap and utility discovery
+precede this bound.  It sends TERM at the deadline and, if the monitored
+command still runs, KILL after a further /five seconds/.  Ordinary expiry
+returns 124; forced SIGKILL returns 137.  A child independently killed by
+SIGKILL can also return 137; the status alone does not prove timeout.
+GNU supervisor/invocation statuses 125/126/127 pass through.  Normal child
+status, stdin, stdout and stderr pass through unchanged; expiry adds the
+utility's stderr signal diagnostic.
+
+The supervisor uses its ordinary process-group mode.  When launched as a
+non-leader (for example in a pipeline), it creates a new group: terminal
+Ctrl-C may not reach it, and terminal reads may stop with SIGTTIN.  Use
+piped input for bounded batch commands.  The launcher does not use
+~--foreground~.  This bounds the Emacs invocation and makes no
+descendant-cleanup guarantee.  Emacs-spawned subprocesses may have separate
+groups; pipe and destination-0 children can survive forced KILL, and a
+TERM-resistant descendant can survive when the monitored process exits
+before escalation.  Apps that start external work must manage its
+lifetime.  Interactive Emacs, the ~emacsclient~ wrapper and
+in-process library/HTTP/MCP calls have no launcher bound.
+
+A timed-out writer may leave partial JSON or other incomplete output.
+No extra document, successful result, rollback or retry is generated.
+The command may already have committed a side effect; timeout does not
+make a mutation safe to repeat.  Hooks remain observations, as described
+in the telemetry section; no parent-side timeout event is emitted.
+
 *** Pre-load eval injection (~--eval~, ~--no-jit~)
 
 The launcher runs ~emacs --batch -Q~ and then loads your app.  Some
@@ -2138,8 +2576,8 @@ which would split line 2 and orphan the format tag — is rejected before
 the file is written.  Put multi-form logic on one line with
 ~(progn ...)~.
 
-With no ~--eval~/~--no-jit~ flags the emitted shebang is byte-identical
-to before, so existing scripts are unaffected.  Injected forms are
+With no ~--eval~/~--no-jit~ flags, no pre-load forms are injected.
+Injected forms are
 launcher content (like ~--env~ vars and ~-L~ paths): they do not change
 the shebang format version, and ~strip~ removes them with the rest of
 the header.
@@ -2327,9 +2765,9 @@ this.  Use ~--app SYMBOL~ to override the auto-detected app symbol.
 Use ~-L DIR~ to add extra load paths.
 
 The server blocks until interrupted (Ctrl-C).  Requires
-[[https://github.com/eschulte/emacs-web-server][web-server]] at runtime --- see [[*Dependencies][Dependencies]] under the Server
-section.  In the dist bundle, ~clime-serve~ is included but
-~web-server~ must be on the ~load-path~ separately.
+the [[https://github.com/cosmicz/emacs-web-server][cosmicz/emacs-web-server]] fork at runtime --- see [[*Dependencies][Dependencies]] under the Server
+section.  In the dist bundle, ~clime-serve~ is included but the fork
+must be on the ~load-path~ separately.
 
 ** Exporting an Agent Skill (~skill~)
 
@@ -2347,6 +2785,12 @@ Code and Codex consume, instead of maintaining separate instructions.
 ~--command~ is the executable spelling agents should type (the name of
 your installed binary/wrapper).  Pass it explicitly whenever the app's
 own name is not the command users actually run.
+
+Negatable options list both spellings (~--auto-paths / --no-auto-paths~),
+so an agent can turn off an option that defaults to on.  Options declared
+in a command's ~clime-mutex~ or ~clime-zip~ are listed with the command,
+followed by a constraint line --- ~Mutually exclusive: `--table`, `--csv`~
+or ~Use together: `--skip`, `--reason`~.
 
 *** Install layouts (~--target~)
 
@@ -2417,7 +2861,7 @@ exactly as ~serve~ does.  Projection reads declaration slots only and
 never runs handlers, ~:setup~, ~:config~, or dotenv --- but arbitrary
 top-level Elisp in the file still executes at load time.  Run ~skill~
 only on app files you trust.  Contract-only static extraction (no
-evaluation) is separate future work ([[bd:clime-o169]]).
+evaluation) is separate future work.
 
 *** Command spelling is a plain token
 
@@ -2431,11 +2875,13 @@ rather than being emitted.
 ** How the shebang works
 
 ~clime-make.el init~ prepends a two-line polyglot header that's valid as
-both shell script and Elisp:
+both shell script and Elisp.  The following schematic expands line 2 for
+readability and omits the leading timeout validation/tool-selection code;
+the generated header keeps that entire line on one physical line:
 
 #+begin_src bash
 #!/bin/sh
-":"; CLIME_ARGV0="$0" exec emacs --batch -Q \
+":"; CLIME_ARGV0="$0" exec ${_clime_timeout_tool:+"$_clime_timeout_tool" --verbose "--kill-after=$_clime_timeout_grace" "$_clime_timeout_bound"} emacs --batch -Q \
   -L "$(dirname "$0")" \
   --eval "(setq load-file-name \"$0\")" \
   --eval "(with-temp-buffer \
@@ -2447,7 +2893,7 @@ both shell script and Elisp:
       (end-of-file nil) \
       (error(princ(format \"clime-sh!: load error: %S\\n\" err) \
         #'external-debugging-output)(kill-emacs 1))))" \
-  -- "$@" # clime-sh!:v2 -*- mode: emacs-lisp; lexical-binding: t; -*-
+  -- "$@" # clime-sh!:v3 -*- mode: emacs-lisp; lexical-binding: t; -*-
 #+end_src
 
 Line 2 is both a shell no-op (~":"~) and the Emacs invocation.  It uses
@@ -2478,7 +2924,8 @@ clime draws inspiration from several projects:
 * Development
 
 #+begin_src bash
-make test              # run tests (SELECT=pattern to filter)
+make test              # run the named representative (SELECT=pattern to filter)
+make test-full         # build required executables and run the exhaustive inventory
 make lint              # byte-compile warnings + checkdoc
 make compile           # byte-compile
 make dist              # build single-file dist/clime.el

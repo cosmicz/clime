@@ -16,6 +16,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'subr-x)
 
 (declare-function json-encode "json")
 (declare-function clime-resolve-type "clime-param-type")
@@ -138,6 +139,20 @@ concatenated (template fns first, override fns after)."
       (clime-option-negatable option)
       (eq (clime-option-type option) 'boolean)
       (eql (clime-option-nargs option) 0)))
+
+(defun clime-option-negation-flags (option)
+  "Return the --no-X spellings the parser accepts for OPTION, or nil.
+Only negatable options have them: one per long flag --X, except a flag
+that already starts with --no- (the parser never accepts --no-no-X).
+Mirrors `clime--negated-flag-p', which decides what is typeable."
+  (when (clime-option-negatable option)
+    (delq nil
+          (mapcar (lambda (flag)
+                    (when (and (string-prefix-p "--" flag)
+                               (> (length flag) 2)
+                               (not (string-prefix-p "--no-" flag)))
+                      (concat "--no-" (substring flag 2))))
+                  (clime-option-flags option)))))
 
 (defun clime--resolve-value (value)
   "Resolve VALUE, calling it if it is a function.
@@ -387,6 +402,9 @@ The returned symbol is a named function for debugging convenience."
        (t values)))))
          (sym (make-symbol (format "clime-exclusive-%s" group-name))))
     (fset sym fn)
+    (put sym 'clime-conform-spec
+         (list :kind 'exclusive :group group-name
+               :members member-names :required (and required t)))
     sym))
 
 (defun clime-check-paired (group-name member-names &optional required)
@@ -395,58 +413,67 @@ GROUP-NAME is a symbol for the zipped value key.  MEMBER-NAMES is a list
 of param name symbols (e.g. \\='(skip reason)).  REQUIRED, when non-nil,
 signals an error if no members are set.  The returned function takes
 \(values, node) and returns updated VALUES with a zipped alist injected
-under GROUP-NAME."
-  (lambda (values _node)
-    (let* ((set-names (cl-remove-if-not
-                       (lambda (k) (assq k values))
-                       member-names))
-           (any-set (> (length set-names) 0))
-           (all-set (= (length set-names) (length member-names))))
-      ;; Required check
-      (when (and required (not any-set))
-        (signal 'clime-usage-error
-                (list (format "Options %s are required"
-                              (mapconcat (lambda (k) (format "%s" k))
-                                         member-names ", "))
-                      :params member-names)))
-      ;; Partial presence check
-      (when (and any-set (not all-set))
-        (let ((missing (cl-remove-if
-                        (lambda (k) (assq k values))
-                        member-names)))
-          (signal 'clime-usage-error
-                  (list (format "%s requires %s"
-                                (car set-names)
-                                (mapconcat (lambda (k) (format "%s" k))
-                                           missing ", "))
-                        :params member-names))))
-      ;; Cardinality check
-      (when all-set
-        (let ((counts (mapcar (lambda (k)
-                                (let ((val (clime-values-value values k)))
-                                  (if (listp val) (length val) 0)))
-                              member-names)))
-          (unless (apply #'= counts)
-            (let ((parts (mapcar (lambda (k)
-                                   (format "%s (%d)" k
+under GROUP-NAME.
+
+The returned symbol is a named function carrying its declarative
+`clime-conform-spec', like `clime-check-exclusive'."
+  (let* ((fn (lambda (values _node)
+               (let* ((set-names (cl-remove-if-not
+                                  (lambda (k) (assq k values))
+                                  member-names))
+                      (any-set (> (length set-names) 0))
+                      (all-set (= (length set-names) (length member-names))))
+                 ;; Required check
+                 (when (and required (not any-set))
+                   (signal 'clime-usage-error
+                           (list (format "Options %s are required"
+                                         (mapconcat (lambda (k) (format "%s" k))
+                                                    member-names ", "))
+                                 :params member-names)))
+                 ;; Partial presence check
+                 (when (and any-set (not all-set))
+                   (let ((missing (cl-remove-if
+                                   (lambda (k) (assq k values))
+                                   member-names)))
+                     (signal 'clime-usage-error
+                             (list (format "%s requires %s"
+                                           (car set-names)
+                                           (mapconcat (lambda (k) (format "%s" k))
+                                                      missing ", "))
+                                   :params member-names))))
+                 ;; Cardinality check
+                 (when all-set
+                   (let ((counts (mapcar (lambda (k)
                                            (let ((val (clime-values-value values k)))
-                                             (if (listp val) (length val) 0))))
-                                 member-names)))
-              (signal 'clime-usage-error
-                      (list (format "Paired options must be used the same number of times: %s"
-                                    (mapconcat #'identity parts ", "))
-                            :params member-names))))
-          ;; Build zipped alist
-          (let* ((n (car counts))
-                 (zipped '()))
-            (dotimes (i n)
-              (let ((row '()))
-                (dolist (k member-names)
-                  (let ((vals (clime-values-value values k)))
-                    (push (cons k (nth i vals)) row)))
-                (push (nreverse row) zipped)))
-            (setq values (clime-values-set values group-name (nreverse zipped) 'conform)))))
-      values)))
+                                             (if (listp val) (length val) 0)))
+                                         member-names)))
+                     (unless (apply #'= counts)
+                       (let ((parts (mapcar (lambda (k)
+                                              (format "%s (%d)" k
+                                                      (let ((val (clime-values-value values k)))
+                                                        (if (listp val) (length val) 0))))
+                                            member-names)))
+                         (signal 'clime-usage-error
+                                 (list (format "Paired options must be used the same number of times: %s"
+                                               (mapconcat #'identity parts ", "))
+                                       :params member-names))))
+                     ;; Build zipped alist
+                     (let* ((n (car counts))
+                            (zipped '()))
+                       (dotimes (i n)
+                         (let ((row '()))
+                           (dolist (k member-names)
+                             (let ((vals (clime-values-value values k)))
+                               (push (cons k (nth i vals)) row)))
+                           (push (nreverse row) zipped)))
+                       (setq values (clime-values-set values group-name (nreverse zipped) 'conform)))))
+                 values)))
+         (sym (make-symbol (format "clime-paired-%s" group-name))))
+    (fset sym fn)
+    (put sym 'clime-conform-spec
+         (list :kind 'paired :group group-name
+               :members member-names :required (and required t)))
+    sym))
 
 ;;; ─── Node (base) ────────────────────────────────────────────────────────
 
@@ -609,24 +636,78 @@ Also runs ancestor collision checks after parent refs are established."
   "Known concrete adapters accepted by `clime-make-dispatch-request'.")
 
 (defconst clime-dispatch-outcomes
-  '(completed not-found usage-error runtime-error rejected)
-  "Known domain outcomes accepted by `clime-make-dispatch-response'.")
+  '(completed partial help version no-handler
+    usage-error not-found rejected runtime-error indeterminate)
+  "Canonical command outcomes accepted by `clime-make-dispatch-response'.
+Terminal invocation-event phases use exactly this vocabulary.")
+
+(defconst clime-dispatch-success-outcomes '(completed help version no-handler)
+  "Outcomes that carry no error.  All other outcomes are failure classes.")
 
 (defconst clime-dispatch--forbidden-metadata-keys
   '(:raw-request :raw-body :raw-socket :raw-process :socket :process)
   "Metadata keys that must not cross the dispatch port.")
 
-(defun clime-dispatch--check-no-callables (value field)
-  "Signal if VALUE under FIELD contains a callable object."
-  (cond
-   ((functionp value)
-    (error "clime-dispatch: %s must not contain callable values" field))
-   ((consp value)
-    (clime-dispatch--check-no-callables (car value) field)
-    (clime-dispatch--check-no-callables (cdr value) field))
-   ((vectorp value)
-    (dotimes (i (length value))
-      (clime-dispatch--check-no-callables (aref value i) field))))
+(defconst clime-dispatch--data-hash-tests '(eq eql equal)
+  "Hash-table tests allowed in wire data.
+A custom `define-hash-table-test' registers callbacks that run on
+`gethash', so a table using one is not inert data.")
+
+(defun clime-dispatch--wire-data-violation (value)
+  "Return why VALUE is not plain wire data, or nil when it is.
+Wire data is a tree of conses, plain vectors and hash-tables (with a
+test in `clime-dispatch--data-hash-tests') whose leaves are numbers,
+strings without text properties, non-callable symbols and bool-vectors.
+Everything else is rejected: callables, records (`read' can forge any
+struct, including clime's own), char-tables, propertized strings, live
+objects such as buffers and markers, and containers reached twice
+\(shared or circular structure).  The walk is iterative, so neither
+list length nor nesting depth is bounded by `max-lisp-eval-depth'."
+  (let ((seen (make-hash-table :test #'eq))
+        (stack (list value))
+        (reason nil))
+    (while (and stack (not reason))
+      (let ((item (pop stack)))
+        (cond
+         ((functionp item) (setq reason "callable value"))
+         ((or (numberp item) (symbolp item) (bool-vector-p item)))
+         ((stringp item)
+          (when (object-intervals item)
+            (setq reason "propertized string")))
+         ((recordp item) (setq reason "record"))
+         ((or (consp item) (vectorp item) (hash-table-p item))
+          (cond
+           ((gethash item seen)
+            (setq reason "shared or circular structure"))
+           ((and (hash-table-p item)
+                 (not (memq (hash-table-test item)
+                            clime-dispatch--data-hash-tests)))
+            (setq reason (format "hash-table with custom test %s"
+                                 (hash-table-test item))))
+           (t
+            (puthash item t seen)
+            (cond
+             ((consp item)
+              (push (cdr item) stack)
+              (push (car item) stack))
+             ((vectorp item)
+              (dotimes (i (length item))
+                (push (aref item i) stack)))
+             (t
+              (maphash (lambda (key val)
+                         (push key stack)
+                         (push val stack))
+                       item))))))
+         (t (setq reason (format "non-data object %s" (type-of item)))))))
+    reason))
+
+(defun clime-dispatch--check-wire-data (value field)
+  "Signal unless VALUE under FIELD is plain wire data; return VALUE.
+See `clime-dispatch--wire-data-violation'."
+  (when-let* ((reason (clime-dispatch--wire-data-violation value)))
+    (if (equal reason "callable value")
+        (error "clime-dispatch: %s must not contain callable values" field)
+      (error "clime-dispatch: %s must be plain data (%s)" field reason)))
   value)
 
 (defun clime-dispatch--check-plist (value field)
@@ -648,7 +729,7 @@ Also runs ancestor collision checks after parent refs are established."
         (error "clime-dispatch: %s contains forbidden key %S"
                field (car tail)))
       (setq tail (cddr tail))))
-  (clime-dispatch--check-no-callables metadata field))
+  (clime-dispatch--check-wire-data metadata field))
 
 (cl-defstruct (clime-dispatch-input (:constructor clime-dispatch-input--create)
                                     (:copier nil))
@@ -658,20 +739,26 @@ Also runs ancestor collision checks after parent refs are established."
   (source nil :type symbol :documentation "Input provenance, e.g. query or json-body.")
   (metadata nil :type list :documentation "Sanitized adapter-owned input metadata."))
 
+(defun clime-dispatch--check-input-fields (caller name source value metadata)
+  "Validate one dispatch input's NAME, SOURCE, VALUE and METADATA.
+CALLER prefixes error messages.  Shared by `clime-make-dispatch-input'
+and `clime-make-dispatch-request', so an input record built without the
+input constructor (`record', `read') is held to the same rules."
+  (unless (symbolp name)
+    (error "%s: :name must be a symbol" caller))
+  (unless (symbolp source)
+    (error "%s: :source must be a symbol" caller))
+  (clime-dispatch--check-wire-data value ":value")
+  (when metadata
+    (clime-dispatch--check-metadata metadata ":metadata")))
+
 (defun clime-make-dispatch-input (&rest args)
   "Create a validated `clime-dispatch-input' from ARGS."
-  (let ((name (plist-get args :name))
-        (source (plist-get args :source))
-        (value (plist-get args :value))
-        (metadata (plist-get args :metadata)))
-    (unless (symbolp name)
-      (error "clime-make-dispatch-input: :name must be a symbol"))
-    (unless (symbolp source)
-      (error "clime-make-dispatch-input: :source must be a symbol"))
-    (clime-dispatch--check-no-callables value ":value")
-    (when metadata
-      (clime-dispatch--check-metadata metadata ":metadata"))
-    (apply #'clime-dispatch-input--create args)))
+  (clime-dispatch--check-input-fields
+   "clime-make-dispatch-input"
+   (plist-get args :name) (plist-get args :source)
+   (plist-get args :value) (plist-get args :metadata))
+  (apply #'clime-dispatch-input--create args))
 
 (cl-defstruct (clime-dispatch-request (:constructor clime-dispatch-request--create)
                                       (:copier nil))
@@ -705,6 +792,13 @@ Also runs ancestor collision checks after parent refs are established."
                 (and (listp inputs)
                      (cl-every #'clime-dispatch-input-p inputs)))
       (error "clime-make-dispatch-request: :inputs must be dispatch inputs"))
+    ;; `clime-dispatch-input-p' only checks the record tag, which `record'
+    ;; and `read' can forge; revalidate every field.
+    (dolist (input inputs)
+      (clime-dispatch--check-input-fields
+       "clime-make-dispatch-request: :inputs"
+       (clime-dispatch-input-name input) (clime-dispatch-input-source input)
+       (clime-dispatch-input-value input) (clime-dispatch-input-metadata input)))
     (when metadata
       (clime-dispatch--check-metadata metadata ":metadata"))
     (when auth-context
@@ -713,30 +807,150 @@ Also runs ancestor collision checks after parent refs are established."
 
 (cl-defstruct (clime-dispatch-response (:constructor clime-dispatch-response--create)
                                        (:copier nil))
-  "Transport-neutral dispatch response before adapter wire mapping."
-  (outcome nil :type symbol :documentation "Domain dispatch outcome.")
-  (exit-code nil :type (or integer null) :documentation "Handler exit code, when applicable.")
+  "The canonical command result.
+Every runner returns one; the CLI exit code and the HTTP status are
+independent projections of its outcome (`clime-result-exit-code',
+`clime-dispatch-response-status').  `error' is the typed-error authority;
+`error-type' and `error-message' are read-only mirrors of it."
+  (outcome nil :type symbol :documentation "Canonical outcome, a member of `clime-dispatch-outcomes'.")
+  (exit-code nil :type (or integer null) :documentation "Optional CLI exit hint reserved for a later contract; not populated or honoured by Clime runners.")
   (body nil :documentation "Rendered body or structured output.")
   (format nil :documentation "Active output format, when known.")
   (content-type nil :type (or string null) :documentation "Rendered content type, when known.")
-  (error-type nil :documentation "Structured error type.")
-  (error-message nil :type (or string null) :documentation "Structured error message.")
+  (error-type nil :read-only t :documentation "Mirror of the typed error's :type.")
+  (error-message nil :read-only t :type (or string null) :documentation "Mirror of the typed error's :message.")
   (metadata nil :type list :documentation "Sanitized response metadata.")
-  (adapter-data nil :type list :documentation "Adapter-owned wire response data."))
+  (adapter-data nil :type list :documentation "Adapter-owned wire response data.")
+  (value nil :documentation "Semantic payload, meaningful when `value-p' is non-nil.")
+  (value-p nil :documentation "Non-nil when a value was supplied, even a nil one.")
+  (error nil :read-only t :documentation "Typed error plist (:type :reason :message [:details]) or nil."))
+
+(defun clime-dispatch--check-error (typed-error)
+  "Validate TYPED-ERROR and return it with :reason defaulted."
+  (clime-dispatch--check-plist typed-error ":error")
+  (let ((type (plist-get typed-error :type))
+        (message (plist-get typed-error :message))
+        (reason (plist-get typed-error :reason)))
+    (unless (and type (symbolp type))
+      (error "clime-make-dispatch-response: :error :type must be a symbol"))
+    (unless (stringp message)
+      (error "clime-make-dispatch-response: :error :message must be a string"))
+    (unless (symbolp reason)
+      (error "clime-make-dispatch-response: :error :reason must be a symbol"))
+    (when (plist-member typed-error :details)
+      (clime-dispatch--check-wire-data (plist-get typed-error :details) ":error :details"))
+    (append (list :type type :reason (or reason type) :message message)
+            (and (plist-member typed-error :details)
+                 (list :details (plist-get typed-error :details))))))
+
+(defun clime-dispatch--normalize-error (args)
+  "Return the typed error described by response constructor ARGS, or nil.
+Legacy :error-type / :error-message are folded into :error; when both forms
+are given they must agree."
+  (let ((typed-error (plist-get args :error))
+        (type-p (plist-get args :error-type))
+        (message-p (plist-get args :error-message)))
+    (cond
+     (typed-error
+      (let ((typed-error (clime-dispatch--check-error typed-error)))
+        (when (or (and type-p (not (eq type-p (plist-get typed-error :type))))
+                  (and message-p (not (equal message-p (plist-get typed-error :message)))))
+          (error "clime-make-dispatch-response: :error-type/:error-message conflict with :error"))
+        typed-error))
+     ((or type-p message-p)
+      (clime-dispatch--check-error
+       (list :type (or type-p 'clime-dispatch-error)
+             :message (or message-p "")))))))
 
 (defun clime-make-dispatch-response (&rest args)
-  "Create a validated `clime-dispatch-response' from ARGS."
-  (let ((outcome (plist-get args :outcome))
-        (metadata (plist-get args :metadata))
-        (adapter-data (plist-get args :adapter-data)))
-    (unless (memq outcome clime-dispatch-outcomes)
-      (error "clime-make-dispatch-response: unknown :outcome %S" outcome))
+  "Create a validated `clime-dispatch-response' from ARGS.
+ARGS may give the typed error as :error, or with the legacy :error-type and
+:error-message keys.  :value-p is derived from the presence of :value.
+This constructor is the single validity authority: a success outcome carries
+no error, a failure outcome carries a typed error, and partial carries a
+value.  The one legacy normalization is an adapter-rendered failure with a
+:body and no error, whose body becomes the message of a
+`clime-dispatch-error'."
+  (unless (memq (plist-get args :outcome) clime-dispatch-outcomes)
+    (error "clime-make-dispatch-response: unknown :outcome %S"
+           (plist-get args :outcome)))
+  (let* ((outcome (plist-get args :outcome))
+         (metadata (plist-get args :metadata))
+         (adapter-data (plist-get args :adapter-data))
+         (value-p (and (plist-member args :value) t))
+         (failure (not (memq outcome clime-dispatch-success-outcomes)))
+         (typed-error (or (clime-dispatch--normalize-error args)
+                          (and failure (stringp (plist-get args :body))
+                               (list :type 'clime-dispatch-error
+                                     :reason 'clime-dispatch-error
+                                     :message (string-trim-right
+                                               (plist-get args :body)))))))
+    (when (and typed-error (not failure))
+      (error "clime-make-dispatch-response: outcome %s cannot carry an error" outcome))
+    (when (and failure (not typed-error))
+      (error "clime-make-dispatch-response: outcome %s requires a typed :error" outcome))
+    (when (and (eq outcome 'partial) (not value-p))
+      (error "clime-make-dispatch-response: partial outcome requires a :value"))
     (when metadata
       (clime-dispatch--check-metadata metadata ":metadata"))
     (when adapter-data
       (clime-dispatch--check-plist adapter-data ":adapter-data")
-      (clime-dispatch--check-no-callables adapter-data ":adapter-data"))
-    (apply #'clime-dispatch-response--create args)))
+      (clime-dispatch--check-wire-data adapter-data ":adapter-data"))
+    (let ((fields (cl-loop for (key val) on args by #'cddr
+                           unless (memq key '(:error :error-type :error-message :value-p))
+                           append (list key val))))
+      (apply #'clime-dispatch-response--create
+             :error typed-error
+             :error-type (plist-get typed-error :type)
+             :error-message (plist-get typed-error :message)
+             :value-p value-p
+             fields))))
+
+;;; ─── Command Result Conditions ──────────────────────────────────────────
+
+(define-error 'clime-command-error "Clime command error")
+(define-error 'clime-not-found "Not found" 'clime-command-error)
+(define-error 'clime-rejected "Rejected" 'clime-command-error)
+(define-error 'clime-indeterminate "Outcome indeterminate" 'clime-command-error)
+
+(defconst clime-result--error-types
+  '((usage-error . clime-usage-error)
+    (not-found . clime-not-found)
+    (rejected . clime-rejected)
+    (runtime-error . error)
+    (indeterminate . clime-indeterminate)
+    (partial . clime-partial))
+  "Typed-error :type for each failure outcome built by `clime-result'.
+`clime-partial' is a documented type symbol, not a signalable condition.")
+
+(defun clime-result (outcome &rest keys)
+  "Return a semantic command result for OUTCOME, for a handler to return.
+KEYS may contain :value, and :message with optional :reason and :details for
+the typed error.  Failure outcomes require :message; success outcomes forbid
+it.  Rendering, format, status and exit code stay runner- and adapter-owned,
+so no other keys are accepted."
+  (let ((unknown (cl-loop for (key _val) on keys by #'cddr
+                          unless (memq key '(:value :reason :message :details))
+                          collect key)))
+    (when unknown
+      (error "clime-result: unsupported keys %S" unknown)))
+  (let* ((message (plist-get keys :message))
+         (failure (not (memq outcome clime-dispatch-success-outcomes)))
+         (typed-error (when (or message (plist-member keys :reason)
+                          (plist-member keys :details))
+                  (append (list :type (or (cdr (assq outcome clime-result--error-types))
+                                          'clime-result-invalid)
+                                :reason (plist-get keys :reason)
+                                :message message)
+                          (and (plist-member keys :details)
+                               (list :details (plist-get keys :details)))))))
+    (when (and failure (not (stringp message)))
+      (error "clime-result: outcome %s requires a :message string" outcome))
+    (apply #'clime-make-dispatch-response
+           :outcome outcome
+           :error typed-error
+           (and (plist-member keys :value)
+                (list :value (plist-get keys :value))))))
 
 ;;; ─── Alias Resolution ───────────────────────────────────────────────────
 
@@ -939,10 +1153,16 @@ options on the group (see `clime--register-output-formats')."
   "Output format option.  Inherits all `clime-option' slots.
 Declares an output mode (e.g. JSON, YAML) as a CLI flag with
 per-format finalize and streaming behavior."
-  (finalize nil :type (or function null) :documentation "Envelope function: (items retval errors) → data | nil.")
+  (finalize nil :type (or function null) :documentation "Envelope function: (items retval errors [result]) → data | nil.  Nil selects the default ok/data/error envelope.")
   (streaming nil :type boolean :documentation "When non-nil, `clime-out' emits immediately (no accumulator).")
   (encoder nil :type (or function null) :documentation "Encoder function: data → string.")
   (error-handler nil :type (or function null) :documentation "Error handler: (msg) → side effect.  Called by `clime-out-error'."))
+
+(defun clime--default-output-error (msg)
+  "Emit MSG through the default immediate JSON error callback.
+Streaming formats use this callback directly.  Buffered runner failures
+use their canonical result through the default finalizer instead."
+  (princ (concat (json-encode `((error . ,msg))) "\n")))
 
 (defun clime-make-output-format (&rest args)
   "Create a `clime-output-format' with defaults.
@@ -958,11 +1178,16 @@ ARGS is a plist of slot values."
     (setq args (plist-put args :encoder
                           (lambda (data) (concat (json-encode data) "\n")))))
   (unless (plist-member args :error-handler)
-    (setq args (plist-put args :error-handler
-                          (lambda (msg) (princ (concat (json-encode `((error . ,msg))) "\n"))))))
+    (setq args (plist-put args :error-handler #'clime--default-output-error)))
   (apply #'clime-output-format--create args))
 
 ;;; ─── App ────────────────────────────────────────────────────────────────
+
+(defconst clime-cli-timeout-max-seconds 31536000
+  "Largest supported CLI timeout or kill-after duration in seconds.
+Larger values can make GNU timeout's setitimer backend warn but continue
+without a timer.  Keep declarations and generated launchers within this
+shared ceiling instead of depending on host-specific timer saturation.")
 
 (cl-defstruct (clime-app (:include clime-group)
                          (:constructor clime-app--create)
@@ -977,8 +1202,10 @@ ARGS is a plist of slot values."
 Called between pass-1 and pass-2, after :setup.  The returned provider
 is a function (command-path param-name) → value, used during finalize.")
   (on-invocation nil :type (or function list null) :documentation "Unified invocation hook(s).
-Fired once per invocation across ALL exit paths — including parse/usage
+Fired once per Emacs invocation across all exit paths — including parse/usage
 failures, help, and version requests that occur before a context exists.
+Generated-launcher refusals before Emacs starts (invalid --timeout or
+missing GNU timeout) are outside this boundary and emit no hook events.
 Each function receives a single `clime-invocation-event' struct.  A bare
 function is normalized to a one-element list at creation time.  Errors in
 hooks are caught and reported via `message', never propagated.  The finalized
@@ -986,7 +1213,8 @@ event is borrowed read-only state shared by hooks in registration order.")
   (on-lifecycle nil :type (or function list null) :documentation "Opt-in lifecycle hook(s).
 Each hook receives a safe-to-project start event before surface setup or
 parsing, followed by a terminal event when this process observes completion.
-Unlike `on-invocation', this list deliberately receives the start event.")
+Unlike `on-invocation', this list deliberately receives the start event.
+Launcher refusals before Emacs starts emit no lifecycle events.")
   (dotenv nil :documentation "Dotenv spec: nil, t (load `.env' from CWD),
 path string, or list of path strings.  Loaded values populate
 `process-environment' during parse/execute so existing :env / :env-prefix
@@ -1078,7 +1306,8 @@ the established completion-hook shape."
   (error-message nil :type (or string null) :documentation "Error message string, when the invocation failed.")
   (start-time nil :type (or float null) :documentation "Invocation start time (`float-time').")
   (duration nil :type (or float null) :documentation "Whole-invocation duration in seconds (parse → done).")
-  (format nil :documentation "Active `clime-output-format', or nil for text mode."))
+  (format nil :documentation "Active `clime-output-format', or nil for text mode.")
+  (result nil :documentation "The canonical `clime-dispatch-response' for this invocation (borrowed, read-only), when one was produced."))
 
 (defun clime-ctx-get (ctx name)
   "Get the value of param NAME from context CTX."
@@ -1328,6 +1557,10 @@ Signals `error' on duplicates."
 (defun clime--validate-tree (root)
   "Validate ROOT and all descendants.
 Checks per-node duplicates and ancestor flag collisions."
+  ;; Reserve only the effective root spelling, including inline promotions.
+  ;; Seeding the ancestor flag set would also forbid valid subcommand options.
+  (when (and (clime-app-p root) (clime-node-find-option root "--timeout"))
+    (error "Root option --timeout is reserved by the generated launcher; use a different root flag or a subcommand option"))
   (clime--validate-tree-1 root nil nil))
 
 (defun clime--validate-tree-1 (node ancestor-flag-owners path)

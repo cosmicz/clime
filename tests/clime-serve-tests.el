@@ -212,6 +212,147 @@
          (names (mapcar (lambda (child) (cdr (assoc "name" child))) children)))
     (should (equal names '("public")))))
 
+(ert-deftest clime-test-serve/command-metadata-includes-conformer-options ()
+  "Options declared in a command's clime-mutex appear in HTTP metadata."
+  (skip-unless (featurep 'clime-serve))
+  (let* ((app (clime-app clime-test--serve-mutex-app
+                :version "1"
+                (clime-command list
+                  :help "List"
+                  (clime-opt limit ("--limit") :help "Limit")
+                  (clime-mutex fmt
+                    (clime-opt table ("--table") :bool :help "Table")
+                    (clime-opt csv ("--csv") :bool :help "CSV")
+                    (clime-opt raw ("--raw") :bool :hidden t :help "Raw"))
+                  (clime-handler (ctx) (ignore ctx) ""))))
+         (nodes (clime-contract-nodes
+                 app :surface 'serve :tree-mode 'prepared
+                 :visibility 'visible :value-mode 'declared))
+         (entry (cl-find-if (lambda (e) (equal (clime-node-name (car e)) "list"))
+                            nodes))
+         (data (clime-serve--node-to-alist entry clime-serve--contract-policy nodes))
+         (names (mapcar (lambda (o) (cdr (assoc "name" o)))
+                        (cdr (assoc "options" data)))))
+    (should (equal names '("limit" "table" "csv")))))
+
+;;; ─── Vendored web-server discovery ─────────────────────────────────────
+
+(defconst clime-test-serve--root
+  (file-name-directory
+   (directory-file-name
+    (file-name-directory (or load-file-name buffer-file-name))))
+  "Project root, containing clime-serve.el and lib/web-server/.")
+
+(ert-deftest clime-test-serve/web-server-directory-ignores-call-time-load-file-name ()
+  "The vendored path comes from clime-serve's own location, not the caller's.
+A built clime-make shebang sets `load-file-name' to its own bin/ path."
+  (skip-unless (featurep 'clime-serve))
+  (let ((load-file-name (expand-file-name "bin/clime-make" clime-test-serve--root)))
+    (should (equal (clime-serve--web-server-directory)
+                   (expand-file-name "lib/web-server" clime-test-serve--root)))))
+
+(defun clime-test-serve--fresh-emacs (load-dirs &rest forms)
+  "Run FORMS in a fresh batch Emacs with LOAD-DIRS on `load-path'.
+Return (EXIT-CODE . OUTPUT).  Nothing is loaded beforehand, as for a CLI."
+  (with-temp-buffer
+    (let ((rc (apply #'call-process "emacs" nil t nil "--batch" "-Q"
+                     (append (mapcan (lambda (d) (list "-L" d)) load-dirs)
+                             (mapcan (lambda (f) (list "--eval" (prin1-to-string f)))
+                                     forms)))))
+      (cons rc (buffer-string)))))
+
+(defmacro clime-test-serve--with-sources-only (dir &rest body)
+  "Bind DIR to a temp directory holding clime's sources but no lib/.
+The vendored web-server is then absent from every discovery candidate."
+  (declare (indent 1))
+  `(let ((,dir (make-temp-file "clime-serve-sources-" t)))
+     (unwind-protect
+         (progn
+           (dolist (f (directory-files clime-test-serve--root t "\\`clime.*\\.el\\'"))
+             (make-symbolic-link f (expand-file-name (file-name-nondirectory f) ,dir)))
+           ,@body)
+       (delete-directory ,dir t))))
+
+(defconst clime-test-serve--vendored-p
+  (file-exists-p (expand-file-name "lib/web-server/web-server.el"
+                                   clime-test-serve--root))
+  "Non-nil when the vendored web-server submodule is initialised.")
+
+(defconst clime-test-serve--probe
+  '(princ (if (featurep 'web-server) "WS-LOADED" "WS-MISSING"))
+  "Form printing whether web-server ended up loaded.")
+
+(ert-deftest clime-test-serve/fresh-emacs-under-clime-make-finds-web-server ()
+  "In a fresh Emacs set up like bin/clime-make, the vendored web-server loads.
+No -L for web-server and no server started: only discovery is exercised."
+  (skip-unless clime-test-serve--vendored-p)
+  (let ((r (clime-test-serve--fresh-emacs
+            (list clime-test-serve--root)
+            `(setq load-file-name ,(expand-file-name "bin/clime-make"
+                                                     clime-test-serve--root))
+            '(require 'clime-serve)
+            '(clime-serve--ensure-web-server)
+            clime-test-serve--probe)))
+    (ert-info ((cdr r) :prefix "subprocess output: ")
+      (should (equal (car r) 0))
+      (should (string-search "WS-LOADED" (cdr r))))))
+
+(ert-deftest clime-test-serve/fresh-emacs-source-load-finds-web-server ()
+  "Ordinary source loading (no outer load-file-name) finds the vendored copy."
+  (skip-unless clime-test-serve--vendored-p)
+  (let ((r (clime-test-serve--fresh-emacs
+            (list clime-test-serve--root)
+            '(require 'clime-serve)
+            '(clime-serve--ensure-web-server)
+            clime-test-serve--probe)))
+    (ert-info ((cdr r) :prefix "subprocess output: ")
+      (should (equal (car r) 0))
+      (should (string-search "WS-LOADED" (cdr r))))))
+
+(ert-deftest clime-test-serve/absent-web-server-gives-actionable-diagnostic ()
+  "With no web-server anywhere, clime-serve says what is missing and how to fix it."
+  (clime-test-serve--with-sources-only dir
+    (let ((r (clime-test-serve--fresh-emacs
+              (list dir)
+              '(require 'clime-serve)
+              '(condition-case err
+                   (progn (clime-serve--ensure-web-server) (princ "NO-ERROR"))
+                 (error (princ (format "DIAG: %s" (error-message-string err))))))))
+      (ert-info ((cdr r) :prefix "subprocess output: ")
+        (should (string-search "DIAG: " (cdr r)))
+        (should (string-search "web-server" (cdr r)))
+        (should (string-search "make submodules" (cdr r)))
+        (should (string-search "-L" (cdr r)))))))
+
+(ert-deftest clime-test-serve/explicit-load-path-and-already-loaded-web-server ()
+  "An explicit -L works without a vendored copy; a loaded web-server short-circuits."
+  (skip-unless clime-test-serve--vendored-p)
+  (let ((ws (expand-file-name "lib/web-server" clime-test-serve--root)))
+    (clime-test-serve--with-sources-only dir
+      ;; Explicit -L, as the README documents for the dist.
+      (let ((r (clime-test-serve--fresh-emacs
+                (list dir ws)
+                `(setq load-file-name ,(expand-file-name "bin/clime-make" dir))
+                '(require 'clime-serve)
+                '(clime-serve--ensure-web-server)
+                clime-test-serve--probe)))
+        (ert-info ((cdr r) :prefix "explicit -L: ")
+          (should (equal (car r) 0))
+          (should (string-search "WS-LOADED" (cdr r)))))
+      ;; Already loaded: nothing is added to load-path.
+      (let ((r (clime-test-serve--fresh-emacs
+                (list dir ws)
+                '(require 'web-server)
+                '(require 'clime-serve)
+                '(let ((before (copy-sequence load-path)))
+                   (clime-serve--ensure-web-server)
+                   (princ (if (equal before load-path) "LOAD-PATH-UNCHANGED" "LOAD-PATH-CHANGED")))
+                clime-test-serve--probe)))
+        (ert-info ((cdr r) :prefix "already loaded: ")
+          (should (equal (car r) 0))
+          (should (string-search "LOAD-PATH-UNCHANGED" (cdr r)))
+          (should (string-search "WS-LOADED" (cdr r))))))))
+
 ;;; ─── Path Params ────────────────────────────────────────────────────────
 
 (ert-deftest clime-test-serve/path-param-consumed-as-arg ()
@@ -337,8 +478,8 @@ Regression test for URL-decode fix (clime-azs1)."
   (let ((result (clime-serve--dispatch clime-test--serve-pathparam-app
                                        '("agent" "hello%20world" "start") nil)))
     ;; Segments arrive pre-decoded by the handler layer; dispatch sees
-    ;; the raw strings.  The fix is in clime-serve--make-handler which
-    ;; applies url-unhex-string before calling dispatch.  So test the
+    ;; the raw strings.  The decoding is in clime-serve--make-handler, which
+    ;; runs the URL codec before calling dispatch.  So test the
     ;; handler layer via integration test below.  Here we confirm that
     ;; dispatch passes through whatever it receives — no double-encoding.
     (should (equal (plist-get result :status) 200))
@@ -379,8 +520,8 @@ text (regression for the serve usage-error rendering fix)."
                                         '("badreq") nil json-fmt)))
     (should (equal (plist-get result :status) 400))
     (should (equal (plist-get result :content-type) "application/json"))
-    (let ((obj (json-read-from-string (plist-get result :body))))
-      (should (equal (cdr (assq 'error obj)) "bad input")))))
+    (let ((obj (clime-test-json-error (plist-get result :body))))
+      (should (equal (cdr (assq 'message obj)) "bad input")))))
 
 ;;; ─── HTTP adapter policies ──────────────────────────────────────────────
 
@@ -478,14 +619,18 @@ text (regression for the serve usage-error rendering fix)."
     (should (string-match-p "Malformed JSON" (plist-get result :body)))))
 
 (ert-deftest clime-test-serve/http-policy-real-malformed-json-400 ()
-  "Malformed JSON bytes from the web-server adapter become controlled 400s."
+  "Malformed JSON bytes from the web-server adapter become controlled 400s.
+The header uses web-server's own uppercase keyword form."
   (skip-unless (featurep 'clime-serve))
   (let* ((request (clime-serve--request-from-web-server
-                   'POST "/submit"
-                   '((:Content-Type . "application/json"))
+                   'POST '("submit")
+                   '((:CONTENT-TYPE . "application/json"))
                    "{\"name\":" "127.0.0.1" 8080 nil))
          (result (clime-serve--dispatch-request clime-test--serve-policy-app
                                                 request nil)))
+    (should (equal "application/json"
+                   (plist-get (clime-dispatch-request-metadata request)
+                              :content-type)))
     (should (equal (plist-get result :status) 400))
     (should (string-match-p "Malformed JSON" (plist-get result :body)))))
 
@@ -760,8 +905,9 @@ text (regression for the serve usage-error rendering fix)."
               (should (eq 'not-found (clime-invocation-event-phase ev)))
               (should (equal '("nonexistent") (clime-invocation-event-path ev)))
               (should (clime-invocation-event-error-message ev))
-              ;; no handler executed → nil exit code, no context
-              (should (null (clime-invocation-event-exit-code ev)))
+              ;; no handler executed → no context; the exit code is still
+              ;; the canonical CLI projection of the not-found result
+              (should (= 1 (clime-invocation-event-exit-code ev)))
               (should (null (clime-invocation-event-context ev)))
               (should (floatp (clime-invocation-event-duration ev))))))
       (setf (clime-app-on-invocation clime-test--serve-app) nil))))
@@ -1045,9 +1191,8 @@ Regression test for URL-decode fix (clime-azs1)."
 (ert-deftest clime-test-serve/parse-query-string-value-with-equals ()
   "Query value containing = is preserved."
   (let ((params (clime-serve--parse-query-string "expr=a=b")))
-    ;; split on first = only: key=expr, value starts at a
-    ;; Current impl splits on all =, so value is "a" — document behavior
-    (should (assoc "expr" params))))
+    ;; Split on the first = only; the rest is the value.
+    (should (equal "a=b" (cdr (assoc "expr" params))))))
 
 ;;; ─── JSON Body Parsing (additional) ─────────────────────────────────────
 
@@ -1100,7 +1245,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "meta") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body))))
+         (parsed (clime-test-json-only-item (plist-get result :body))))
     (should (equal (plist-get result :status) 200))
     (should (equal (cdr (assoc "name" parsed)) "clime-test--serve-app"))
     (should (equal (cdr (assoc "version" parsed)) "1.0"))))
@@ -1125,7 +1270,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body)))
+         (parsed (clime-test-json-only-item (plist-get result :body)))
          (commands (cdr (assoc "commands" parsed))))
     (should (equal (plist-get result :status) 200))
     ;; Should have health and db group
@@ -1141,7 +1286,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body)))
+         (parsed (clime-test-json-only-item (plist-get result :body)))
          (commands (cdr (assoc "commands" parsed)))
          (db (cl-find-if (lambda (c) (equal (cdr (assoc "name" c)) "db")) commands))
          (children (cdr (assoc "children" db)))
@@ -1159,7 +1304,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body)))
+         (parsed (clime-test-json-only-item (plist-get result :body)))
          (commands (cdr (assoc "commands" parsed)))
          (db (cl-find-if (lambda (c) (equal (cdr (assoc "name" c)) "db")) commands))
          (children (cdr (assoc "children" db)))
@@ -1185,7 +1330,7 @@ Regression test for URL-decode fix (clime-azs1)."
          (json-object-type 'alist)
          (json-key-type 'string)
          (commands (cdr (assoc "commands"
-                               (json-read-from-string (plist-get result :body)))))
+                               (clime-test-json-only-item (plist-get result :body)))))
          (inspect (aref commands 0))
          (option (aref (cdr (assoc "options" inspect)) 0))
          (arg (aref (cdr (assoc "args" inspect)) 0)))
@@ -1196,7 +1341,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                                 '("_api" "commands") nil))
            (base-commands
             (cdr (assoc "commands"
-                        (json-read-from-string (plist-get base-result :body)))))
+                        (clime-test-json-only-item (plist-get base-result :body)))))
            (db (cl-find-if (lambda (command)
                              (equal (cdr (assoc "name" command)) "db"))
                            base-commands))
@@ -1220,7 +1365,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body)))
+         (parsed (clime-test-json-only-item (plist-get result :body)))
          (commands (cdr (assoc "commands" parsed))))
     (should (cl-some (lambda (c) (equal (cdr (assoc "name" c)) "visible")) commands))
     (should-not (cl-some (lambda (c) (equal (cdr (assoc "name" c)) "secret")) commands))))
@@ -1234,7 +1379,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body)))
+         (parsed (clime-test-json-only-item (plist-get result :body)))
          (commands (cdr (assoc "commands" parsed)))
          (health (cl-find-if (lambda (c) (equal (cdr (assoc "name" c)) "health")) commands))
          (db (cl-find-if (lambda (c) (equal (cdr (assoc "name" c)) "db")) commands)))
@@ -1252,7 +1397,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands" "db" "migrate") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body))))
+         (parsed (clime-test-json-only-item (plist-get result :body))))
     (should (equal (plist-get result :status) 200))
     (should (equal (cdr (assoc "name" parsed)) "migrate"))
     (should (equal (cdr (assoc "help" parsed)) "Run migrations"))))
@@ -1264,7 +1409,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands" "secret") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body))))
+         (parsed (clime-test-json-only-item (plist-get result :body))))
     (should (equal (plist-get result :status) 200))
     (should (equal (cdr (assoc "name" parsed)) "secret"))))
 
@@ -1277,7 +1422,7 @@ Regression test for URL-decode fix (clime-azs1)."
                                          '("_api" "commands" "db") nil))
          (json-object-type 'alist)
          (json-key-type 'string)
-         (parsed (json-read-from-string (plist-get result :body))))
+         (parsed (clime-test-json-only-item (plist-get result :body))))
     (should (equal (plist-get result :status) 200))
     (should (equal (cdr (assoc "name" parsed)) "db"))
     (should (equal (cdr (assoc "type" parsed)) "group"))
@@ -1367,7 +1512,7 @@ Regression test for URL-decode fix (clime-azs1)."
          (ct   (plist-get result :content-type)))
     (should (equal (plist-get result :status) 200))
     ;; Body should be JSON-encoded (the handler calls clime-out with alist)
-    (should (let ((parsed (json-read-from-string body)))
+    (should (let ((parsed (clime-test-json-only-item body)))
               (equal (cdr (assq 'items parsed)) [1 2 3])))
     (should (equal ct "application/json"))))
 
@@ -1397,7 +1542,7 @@ Regression test for URL-decode fix (clime-azs1)."
          (body (plist-get result :body))
          (ct   (plist-get result :content-type)))
     (should (equal (plist-get result :status) 200))
-    (should (let ((parsed (json-read-from-string body)))
+    (should (let ((parsed (clime-test-json-only-item body)))
               (equal (cdr (assq 'status parsed)) "ok")))
     (should (equal ct "application/json"))))
 
@@ -1418,7 +1563,7 @@ Regression test for URL-decode fix (clime-azs1)."
          (ct   (plist-get result :content-type)))
     (should (equal (plist-get result :status) 200))
     ;; Should parse as JSON
-    (should (let ((parsed (json-read-from-string body)))
+    (should (let ((parsed (clime-test-json-only-item body)))
               (stringp (cdr (assq 'name parsed)))))
     (should (equal ct "application/json"))))
 
@@ -1525,7 +1670,7 @@ application/json even when the app registers no output formats."
     (should (equal (plist-get result :status) 200))
     (should (equal ct "application/json"))
     ;; Body must be valid JSON with the expected app metadata
-    (let ((parsed (json-read-from-string body)))
+    (let ((parsed (clime-test-json-only-item body)))
       (should (equal (cdr (assq 'name parsed)) "clime-test--serve-app")))))
 
 (ert-deftest clime-test-serve/api-commands-defaults-to-json-without-app-format ()
@@ -1537,7 +1682,7 @@ application/json even when the app registers no output formats."
          (body (plist-get result :body)))
     (should (equal (plist-get result :status) 200))
     (should (equal ct "application/json"))
-    (let ((parsed (json-read-from-string body)))
+    (let ((parsed (clime-test-json-only-item body)))
       (should (assq 'commands parsed)))))
 
 (ert-deftest clime-test-serve/api-honors-app-json-format ()
@@ -1579,7 +1724,7 @@ application/json even when the app registers no output formats."
          (body (plist-get result :body))
          (ct   (plist-get result :content-type)))
     (should (equal (plist-get result :status) 200))
-    (should (let ((parsed (json-read-from-string body)))
+    (should (let ((parsed (clime-test-json-only-item body)))
               (equal (cdr (assq 'items parsed)) [1 2 3])))
     (should (equal ct "application/json"))))
 
@@ -1668,7 +1813,7 @@ application/json even when the app registers no output formats."
                                         '("list") nil fmt)))
     (should (equal (plist-get result :status) 200))
     (should (equal (plist-get result :content-type) "application/json"))
-    (should (let ((parsed (json-read-from-string (plist-get result :body))))
+    (should (let ((parsed (clime-test-json-only-item (plist-get result :body))))
               (equal (cdr (assq 'items parsed)) [1 2 3])))))
 
 ;;; ─── Auth gate (clime-serve--auth-gate / --unauthorized) ───────────────
@@ -1756,7 +1901,7 @@ authinfo lookups in batch."
                            "Content-Type: application/json" nil t))
                   (goto-char (point-min))
                   (search-forward "\n\n" nil t)
-                  (let ((parsed (json-read-from-string
+                  (let ((parsed (clime-test-json-only-item
                                  (buffer-substring (point) (point-max)))))
                     (should (equal (cdr (assq 'items parsed)) [1 2 3]))))
               (kill-buffer buf))))
@@ -1811,7 +1956,7 @@ JSON error envelope, and the handler is never invoked."
                   (should (search-forward "200" nil t))
                   (goto-char (point-min))
                   (search-forward "\n\n" nil t)
-                  (let ((parsed (json-read-from-string
+                  (let ((parsed (clime-test-json-only-item
                                  (buffer-substring (point) (point-max)))))
                     (should (equal (cdr (assq 'items parsed)) [1 2 3]))))
               (kill-buffer buf))))
@@ -1835,6 +1980,625 @@ JSON error envelope, and the handler is never invoked."
                   (should (search-forward "200" nil t)))
               (kill-buffer buf))))
       (when server (clime-serve-stop server)))))
+
+;;; ─── HTTP header authority: real headers, never query keys ──────────
+;;
+;; web-server's `ws-parse' gives real headers as uppercase keyword keys and
+;; query/form parameters as string keys in one alist.  Policy metadata
+;; (Content-Type, Origin, Sec-Fetch-Site) must come from the keyword
+;; headers only; a same-named query key stays an ordinary query input.
+
+(ert-deftest clime-test-serve/header-lookup-reads-parsed-wire-headers ()
+  "Headers exactly as `ws-parse' produces them reach the policy reader,
+whatever the case of the requested name."
+  (clime-test-serve--require-web-server)
+  (dolist (pair '(("Origin" . "https://outside.invalid")
+                  ("Sec-Fetch-Site" . "cross-site")
+                  ("Content-Type" . "application/json")))
+    (let ((headers (ws-parse nil (concat (car pair) ": " (cdr pair)))))
+      (should (keywordp (caar headers)))
+      (dolist (name (list (car pair) (downcase (car pair)) (upcase (car pair))))
+        (should (equal (list name (cdr pair))
+                       (list name (clime-serve--header-value headers name))))))))
+
+(ert-deftest clime-test-serve/query-keys-never-supply-policy-headers ()
+  "String query keys neither invent nor shadow a header, in either list
+order."
+  (clime-test-serve--require-web-server)
+  (dolist (pair '(("Origin" . "https://outside.invalid")
+                  ("Sec-Fetch-Site" . "cross-site")
+                  ("Content-Type" . "text/plain")))
+    (let* ((query (list (cons (car pair) "query-forgery")
+                        (cons (downcase (car pair)) "query-forgery")))
+           (wire (ws-parse nil (concat (car pair) ": " (cdr pair)))))
+      (should (equal (list (car pair) nil)
+                     (list (car pair) (clime-serve--header-value query (car pair)))))
+      (dolist (headers (list (append query wire) (append wire query)))
+        (should (equal (list (car pair) (cdr pair))
+                       (list (car pair)
+                             (clime-serve--header-value headers (car pair)))))))))
+
+(ert-deftest clime-test-serve/parsed-origin-rejects-cross-site-and-allows-match ()
+  "Same-origin policy consumes the parsed headers: cross-site is refused
+and a matching origin is allowed."
+  (clime-test-serve--require-web-server)
+  (dolist (case '(("https://outside.invalid" "cross-site" 403)
+                  ("http://127.0.0.1:8080" "same-origin" nil)))
+    (let* ((origin (nth 0 case))
+           (headers (append (ws-parse nil (concat "Origin: " origin))
+                            (ws-parse nil (concat "Sec-Fetch-Site: " (nth 1 case)))))
+           (request (clime-serve--request-from-web-server
+                     'POST '("mutate") headers nil "127.0.0.1" 8080 nil))
+           (result (clime-serve--policy-rejection '(:same-origin t) request nil)))
+      (should (equal origin (plist-get (clime-dispatch-request-metadata request)
+                                       :origin)))
+      (if (nth 2 case)
+          (should (and result (= (clime-dispatch-response-status result) 403)))
+        (should-not result)))))
+
+(ert-deftest clime-test-serve/parsed-content-type-allows-json-and-refuses-text ()
+  "A parsed JSON content type is accepted and a parsed text/plain refused."
+  (clime-test-serve--require-web-server)
+  (dolist (case '(("application/json" nil) ("text/plain" 415)))
+    (let* ((headers (ws-parse nil (concat "Content-Type: " (car case))))
+           (request (clime-serve--request-from-web-server
+                     'POST '("mutate") headers "{\"x\":1}" "127.0.0.1" 8080 nil))
+           (result (clime-serve--policy-rejection
+                    '(:content-types ("application/json")) request nil)))
+      (should (equal (car case) (plist-get (clime-dispatch-request-metadata request)
+                                           :content-type)))
+      (if (nth 1 case)
+          (should (and result (= (clime-dispatch-response-status result) 415)))
+        (should-not result)))))
+
+;; Real-socket authority cases: a listener on a fixed port so that its
+;; server origin is known, handlers that count their effects, and a raw
+;; client that bounds every exchange by an absolute deadline.
+
+(defconst clime-test-serve--authority-port 9915
+  "Port of the header-authority listener.")
+
+(defvar clime-test-serve--authority-calls 0
+  "Handler effects observed on the header-authority app.")
+
+(eval '(clime-app clime-test--serve-authority-app
+         :version "1.0"
+         (clime-output-format json ("--json"))
+         (clime-command mutate
+           :adapter-policies '((http . (:methods (POST) :same-origin t)))
+           (clime-option origin ("--origin") :type 'string)
+           (clime-option sec-fetch-site ("--sec-fetch-site") :type 'string)
+           (clime-handler (ctx)
+             (cl-incf clime-test-serve--authority-calls)
+             (format "mutate:%s" (or (clime-ctx-get ctx 'origin) "-"))))
+         (clime-command submit
+           :adapter-policies '((http . (:methods (POST)
+                                        :content-types ("application/json"))))
+           (clime-option name ("--name") :type 'string)
+           (clime-option content-type ("--content-type") :type 'string)
+           (clime-handler (ctx)
+             (cl-incf clime-test-serve--authority-calls)
+             (format "submit:%s:%s" (clime-ctx-get ctx 'name)
+                     (or (clime-ctx-get ctx 'content-type) "-")))))
+      t)
+
+(defun clime-test-serve--raw-request (port method path headers &optional body)
+  "Send one HTTP/1.1 request to 127.0.0.1:PORT; return (STATUS HEAD BODY).
+HEADERS is an alist of (NAME . VALUE) strings.  The request carries
+Content-Length and Connection: close.  Reading stops once the response
+is complete or at an absolute five-second deadline, and the connection
+is always deleted."
+  (let* ((body (or body ""))
+         (deadline (+ (float-time) 5))
+         (out "")
+         (proc (open-network-stream "clime-test-serve-raw" nil "127.0.0.1" port)))
+    (unwind-protect
+        (progn
+          (set-process-coding-system proc 'binary 'binary)
+          (set-process-filter proc (lambda (_p s) (setq out (concat out s))))
+          (process-send-string
+           proc (concat (format "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                                method path port)
+                        (mapconcat (lambda (h) (format "%s: %s\r\n" (car h) (cdr h)))
+                                   headers "")
+                        (format "Content-Length: %d\r\nConnection: close\r\n\r\n"
+                                (string-bytes body))
+                        body))
+          (while (and (< (float-time) deadline)
+                      (process-live-p proc)
+                      (not (clime-test-serve--response-complete-p out)))
+            (accept-process-output proc 0.05)))
+      (ignore-errors (delete-process proc)))
+    (let ((sep (string-match "\r\n\r\n" out)))
+      (unless (and sep (string-match "\\`HTTP/[0-9.]+ \\([0-9]+\\)" out))
+        (error "No HTTP response on port %d before the deadline" port))
+      (list (string-to-number (match-string 1 out))
+            (substring out 0 sep)
+            (substring out (+ sep 4))))))
+
+(defun clime-test-serve--response-complete-p (out)
+  "Return non-nil when OUT holds a whole response with its declared body."
+  (let ((sep (string-match "\r\n\r\n" out)))
+    (and sep
+         (let ((head (substring out 0 sep)))
+           (if (string-match "^Content-Length: *\\([0-9]+\\)" head)
+               (>= (- (string-bytes out) (+ sep 4))
+                   (string-to-number (match-string 1 head)))
+             nil)))))
+
+(defmacro clime-test-serve--with-authority-server (events &rest body)
+  "Run BODY against a live header-authority listener.
+EVENTS is bound to the list of invocation events, newest first.  The
+effect counter starts at zero and the listener always stops."
+  (declare (indent 1))
+  `(progn
+     (skip-unless (featurep 'clime-serve))
+     (clime-test-serve--require-web-server)
+     (let ((server nil)
+           (,events nil)
+           (saved (clime-app-on-invocation clime-test--serve-authority-app))
+           (debug-on-error nil))
+       (setq clime-test-serve--authority-calls 0)
+       (unwind-protect
+           (progn
+             (setf (clime-app-on-invocation clime-test--serve-authority-app)
+                   (list (lambda (e) (push e ,events))))
+             (setq server (clime-serve clime-test--serve-authority-app
+                                       :port clime-test-serve--authority-port
+                                       :default-format 'json))
+             ,@body)
+         (setf (clime-app-on-invocation clime-test--serve-authority-app) saved)
+         (when server (clime-serve-stop server))))))
+
+(ert-deftest clime-test-serve/real-cross-site-origin-refused-despite-query ()
+  "A real cross-site Origin and Sec-Fetch-Site are refused with 403, no
+handler effect and one rejected event, though the query forges a matching
+origin."
+  (clime-test-serve--with-authority-server events
+    (let* ((port clime-test-serve--authority-port)
+           (forged (format "http://127.0.0.1:%d" port))
+           (response (clime-test-serve--raw-request
+                      port "POST"
+                      (concat "/mutate?origin=" (url-hexify-string forged)
+                              "&sec-fetch-site=same-origin")
+                      '(("Origin" . "https://outside.invalid")
+                        ("Sec-Fetch-Site" . "cross-site")))))
+      (should (equal '(403 0) (list (car response) clime-test-serve--authority-calls)))
+      (should (equal '(rejected) (mapcar #'clime-invocation-event-phase events))))))
+
+(ert-deftest clime-test-serve/real-matching-origin-allowed ()
+  "Control: a real matching Origin with same-origin fetch is served."
+  (clime-test-serve--with-authority-server _events
+    (let* ((port clime-test-serve--authority-port)
+           (response (clime-test-serve--raw-request
+                      port "POST" "/mutate"
+                      `(("Origin" . ,(format "http://127.0.0.1:%d" port))
+                        ("Sec-Fetch-Site" . "same-origin")))))
+      (should (equal '(200 1) (list (car response) clime-test-serve--authority-calls))))))
+
+(ert-deftest clime-test-serve/same-named-query-stays-an-ordinary-input ()
+  "A query key named like a policy header is an ordinary query input: it
+reaches the handler as its option and does not override the real Origin."
+  (clime-test-serve--with-authority-server _events
+    (let* ((port clime-test-serve--authority-port)
+           (response (clime-test-serve--raw-request
+                      port "POST" "/mutate?origin=query-value"
+                      `(("Origin" . ,(format "http://127.0.0.1:%d" port))
+                        ("Sec-Fetch-Site" . "same-origin")))))
+      (should (equal '(200 1) (list (car response) clime-test-serve--authority-calls)))
+      (should (string-match-p "mutate:query-value" (nth 2 response))))))
+
+(ert-deftest clime-test-serve/real-text-content-type-refused-despite-query ()
+  "A real text/plain body is refused with 415 and no handler effect, though
+the query forges application/json."
+  (clime-test-serve--with-authority-server _events
+    (let ((response (clime-test-serve--raw-request
+                     clime-test-serve--authority-port "POST"
+                     "/submit?content-type=application%2Fjson"
+                     '(("Content-Type" . "text/plain"))
+                     "{\"name\":\"Ada\"}")))
+      (should (equal '(415 0) (list (car response) clime-test-serve--authority-calls))))))
+
+(ert-deftest clime-test-serve/real-json-content-type-accepted-despite-query ()
+  "A real application/json body is served, though the query forges
+text/plain; the query value stays an ordinary input."
+  (clime-test-serve--with-authority-server _events
+    (let ((response (clime-test-serve--raw-request
+                     clime-test-serve--authority-port "POST"
+                     "/submit?content-type=text%2Fplain"
+                     '(("Content-Type" . "application/json"))
+                     "{\"name\":\"Ada\"}")))
+      (should (equal '(200 1) (list (car response) clime-test-serve--authority-calls)))
+      (should (string-match-p "submit:Ada:text/plain" (nth 2 response))))))
+
+;;; ─── URL Codec (clime-25n7) ─────────────────────────────────────────────
+
+;; URL query and path text is decoded once from the raw request-target, as
+;; strict UTF-8.  Body form params come from web-server's form accessor and
+;; keep their legacy decoding; this codec makes no claim about them.
+
+(defun clime-test-serve--url-parts (url)
+  "Return URL's segments, query and error as a list."
+  (list (clime-serve--url-segments url)
+        (clime-serve--url-query url)
+        (clime-serve--url-error url)))
+
+(defun clime-test-serve--url-refusal (thunk)
+  "Return the data of the `clime-serve-malformed-url' THUNK signals, or nil."
+  (condition-case err
+      (progn (funcall thunk) nil)
+    (clime-serve-malformed-url (cdr err))))
+
+(ert-deftest clime-test-serve/url-codec-utf8-text ()
+  "Components decode once, as UTF-8, into Unicode text (K1/K2).
+Raw octets and their percent-encoded form decode alike.  CR and LF,
+U+FEFF and a valid U+FFFD are kept as they are."
+  (skip-unless (featurep 'clime-serve))
+  (dolist (case '(("%C3%A9" . "\u00e9") ("\303\251" . "\u00e9")
+                  ("%F0%9F%98%80" . "\U0001F600") ("\360\237\230\200" . "\U0001F600")
+                  ("%E6%BC%A2" . "\u6f22") ("caf%C3%A9" . "caf\u00e9")
+                  ("%0D%0A" . "\r\n") ("%0D" . "\r") ("%EF%BB%BF" . "\ufeff")
+                  ("%EF%BF%BD" . "\ufffd") ("plain" . "plain")))
+    (should (equal (cdr case) (clime-serve--decode-component (car case))))))
+
+(ert-deftest clime-test-serve/url-codec-refusals ()
+  "Malformed escapes and invalid UTF-8 are refused with their reason (K3)."
+  (skip-unless (featurep 'clime-serve))
+  (dolist (case '(("%E" . malformed-escape) ("%GZ" . malformed-escape)
+                  ("a%" . malformed-escape) ("%4" . malformed-escape)
+                  ("%FF" . invalid-utf8) ("%C3" . invalid-utf8)
+                  ("%C0%80" . invalid-utf8) ("%ED%A0%80" . invalid-utf8)
+                  ("%F4%90%80%80" . invalid-utf8) ("\377" . invalid-utf8)
+                  ("\303" . invalid-utf8)))
+    (should (equal (list (cdr case))
+                   (clime-test-serve--url-refusal
+                    (lambda () (clime-serve--decode-component (car case))))))))
+
+(ert-deftest clime-test-serve/url-codec-query-grammar ()
+  "Raw delimiters split first; each field splits at its first \"=\" (K4).
+Empty sequences are skipped, a bare key is a flag, the empty name is
+kept, and an encoded delimiter stays inside its value, decoded once."
+  (skip-unless (featurep 'clime-serve))
+  (should (equal '(("a" . "b=c") ("e" . "") ("f" . t) ("" . "x")
+                   ("d" . "&=%") ("p" . "%26"))
+                 (clime-serve--parse-query-string
+                  "&a=b=c&&e=&f&=x&d=%26%3D%25&p=%2526&")))
+  (should (equal '(("a" . "1") ("a" . "2"))
+                 (clime-serve--parse-query-string "a=1&a=2"))))
+
+(ert-deftest clime-test-serve/url-codec-plus-and-slash ()
+  "\"+\" is a space only in the query; %2F stays inside its segment (K6)."
+  (skip-unless (featurep 'clime-serve))
+  (should (equal '(("a b" . "c d") ("e" . "+"))
+                 (clime-serve--parse-query-string "a+b=c+d&e=%2B")))
+  (should (equal '(("x+y" "a/b" "+") nil nil)
+                 (clime-test-serve--url-parts
+                  (clime-serve--decode-url "/x+y/a%2Fb/%2B" nil)))))
+
+(ert-deftest clime-test-serve/url-codec-result-atomic ()
+  "A failure anywhere in the URL leaves no segments and no query.
+The valid empty root stays distinct from an invalid URL."
+  (skip-unless (featurep 'clime-serve))
+  (should (equal '(nil nil nil)
+                 (clime-test-serve--url-parts (clime-serve--decode-url "/" nil))))
+  (should (equal '(("a") (("q" . "1")) nil)
+                 (clime-test-serve--url-parts (clime-serve--decode-url "/a" "q=1"))))
+  (should (equal '(nil nil invalid-utf8)
+                 (clime-test-serve--url-parts (clime-serve--decode-url "/a/%FF" "q=1"))))
+  (should (equal '(nil nil malformed-escape)
+                 (clime-test-serve--url-parts (clime-serve--decode-url "/a" "q=%E")))))
+
+;; A live listener for the codec at the real web-server boundary.  Auth sees
+;; every request; the normalizer wrapper records the inputs each dispatch
+;; request carries; the handlers count their effects.
+
+(defconst clime-test-serve--url-port 9917
+  "Port of the URL-codec listener.")
+
+(defvar clime-test-serve--url-calls 0
+  "Handler effects observed on the URL-codec app.")
+
+(defvar clime-test-serve--url-auth nil
+  "Request-info plists the URL-codec auth predicate saw, newest first.")
+
+(defvar clime-test-serve--url-inputs nil
+  "Inputs of each normalized request as (NAME VALUE SOURCE), newest first.")
+
+(eval `(clime-app clime-test--serve-url-app
+         :version "1.0"
+         (clime-command echo
+           (clime-option a ("--a"))
+           (clime-option b ("--b"))
+           (clime-option c ("--c"))
+           (clime-option q ("--q"))
+           (clime-option flag ("--flag"))
+           (clime-handler (ctx)
+             (cl-incf clime-test-serve--url-calls)
+             (format "echo:%S" (mapcar (lambda (name) (clime-ctx-get ctx name))
+                                       '(a b c q flag)))))
+         (clime-group item
+           (clime-arg id :required t)
+           (clime-command show
+             (clime-handler (ctx)
+               (cl-incf clime-test-serve--url-calls)
+               (format "item:%S" (clime-ctx-get ctx 'id)))))
+         ;; Non-ASCII path argument and option name; the handler reports
+         ;; code points, so the assertion does not depend on body encoding.
+         (clime-group uni
+           (clime-arg id :required t)
+           (clime-command show
+             (clime-option ,(intern "kéy") ("--kéy"))
+             (clime-handler (ctx)
+               (cl-incf clime-test-serve--url-calls)
+               (format "uni:%S"
+                       (list (string-to-list (clime-ctx-get ctx 'id))
+                             (string-to-list
+                              (or (clime-ctx-get ctx ',(intern "kéy")) "")))))))
+         (clime-command open
+           (clime-handler (_ctx)
+             (cl-incf clime-test-serve--url-calls)
+             "open")))
+      t)
+
+(defmacro clime-test-serve--with-url-server (auth events &rest body)
+  "Run BODY against a live URL-codec listener whose auth predicate is AUTH.
+EVENTS is bound to the invocation events, newest first.  Counters and
+records start empty and the listener always stops."
+  (declare (indent 2))
+  `(progn
+     (skip-unless (featurep 'clime-serve))
+     (clime-test-serve--require-web-server)
+     (let ((server nil)
+           (,events nil)
+           (saved (clime-app-on-invocation clime-test--serve-url-app))
+           (normalize (symbol-function 'clime-serve--request-from-web-server))
+           (predicate ,auth)
+           (debug-on-error nil))
+       (setq clime-test-serve--url-calls 0
+             clime-test-serve--url-auth nil
+             clime-test-serve--url-inputs nil)
+       (unwind-protect
+           (cl-letf (((symbol-function 'clime-serve--request-from-web-server)
+                      (lambda (&rest arguments)
+                        (let ((request (apply normalize arguments)))
+                          (push (mapcar (lambda (input)
+                                          (list (clime-dispatch-input-name input)
+                                                (clime-dispatch-input-value input)
+                                                (clime-dispatch-input-source input)))
+                                        (clime-dispatch-request-inputs request))
+                                clime-test-serve--url-inputs)
+                          request))))
+             (setf (clime-app-on-invocation clime-test--serve-url-app)
+                   (list (lambda (e) (push e ,events))))
+             (setq server (clime-serve clime-test--serve-url-app
+                                       :port clime-test-serve--url-port
+                                       :auth (lambda (info)
+                                               (push info clime-test-serve--url-auth)
+                                               (funcall predicate info))))
+             ,@body)
+         (setf (clime-app-on-invocation clime-test--serve-url-app) saved)
+         (when server (clime-serve-stop server))))))
+
+(defun clime-test-serve--url-request (target &optional method headers body)
+  "Send METHOD (default GET) of raw TARGET to the URL-codec listener."
+  (clime-test-serve--raw-request clime-test-serve--url-port (or method "GET")
+                                 target headers body))
+
+(defun clime-test-serve--url-send (text)
+  "Send raw request TEXT to the URL-codec listener; return (STATUS HEAD BODY)."
+  (let* ((deadline (+ (float-time) 5))
+         (out "")
+         (proc (open-network-stream "clime-test-serve-url" nil "127.0.0.1"
+                                    clime-test-serve--url-port)))
+    (unwind-protect
+        (progn
+          (set-process-coding-system proc 'binary 'binary)
+          (set-process-filter proc (lambda (_p s) (setq out (concat out s))))
+          (process-send-string proc text)
+          (while (and (< (float-time) deadline)
+                      (process-live-p proc)
+                      (not (clime-test-serve--response-complete-p out)))
+            (accept-process-output proc 0.05)))
+      (ignore-errors (delete-process proc)))
+    (let ((sep (string-match "\r\n\r\n" out)))
+      (unless (and sep (string-match "\\`HTTP/[0-9.]+ \\([0-9]+\\)" out))
+        (error "No HTTP response on port %d before the deadline"
+               clime-test-serve--url-port))
+      (list (string-to-number (match-string 1 out))
+            (substring out 0 sep)
+            (substring out (+ sep 4))))))
+
+(defun clime-test-serve--url-auth-view ()
+  "Return (PATH SEGMENTS URL-ERROR) for each auth call, oldest first."
+  (mapcar (lambda (info)
+            (list (plist-get info :path) (plist-get info :segments)
+                  (plist-get info :url-error)))
+          (reverse clime-test-serve--url-auth)))
+
+(ert-deftest clime-test-serve/url-wire-non-ascii-decoded ()
+  "Non-ASCII URL query and path text reaches dispatch decoded (K1/K2).
+Percent-encoded and raw octets decode alike."
+  (clime-test-serve--with-url-server #'always _events
+    (should (equal 200 (car (clime-test-serve--url-request
+                             "/echo?a=%C3%A9&b=\303\251&q=%F0%9F%98%80"))))
+    (should (equal '((a "\u00e9" query) (b "\u00e9" query) (q "\U0001F600" query))
+                   (car clime-test-serve--url-inputs)))
+    (should (equal 200 (car (clime-test-serve--url-request "/item/caf%C3%A9/show"))))
+    (should (equal '("item" "caf\u00e9" "show")
+                   (plist-get (car clime-test-serve--url-auth) :segments)))
+    (should (= 2 clime-test-serve--url-calls))))
+
+(ert-deftest clime-test-serve/url-wire-malformed-400 ()
+  "A malformed URL is a typed 400 after auth, before any dispatch (K3, d).
+The message names only the reason; one rejected event, no handler."
+  (dolist (case '(("/echo?a=%FF" . invalid-utf8) ("/echo?a=%C3" . invalid-utf8)
+                  ("/echo?a=\377" . invalid-utf8) ("/echo?a=%E" . malformed-escape)
+                  ("/%FF/echo" . invalid-utf8)))
+    (clime-test-serve--with-url-server #'always events
+      (let ((response (clime-test-serve--url-request (car case)))
+            (message (format "Malformed request URL: %s" (cdr case))))
+        (should (equal 400 (car response)))
+        (should (equal (concat message "\n") (nth 2 response)))
+        (should (= 0 clime-test-serve--url-calls))
+        (should-not clime-test-serve--url-inputs)
+        (should (equal `((rejected 400 clime-serve-malformed-url ,message))
+                       (mapcar (lambda (e)
+                                 (list (clime-invocation-event-phase e)
+                                       (clime-invocation-event-response-status e)
+                                       (clime-invocation-event-error-type e)
+                                       (clime-invocation-event-error-message e)))
+                               events)))
+        (should (equal (list (cdr case))
+                       (mapcar (lambda (i) (plist-get i :url-error))
+                               clime-test-serve--url-auth)))))))
+
+(ert-deftest clime-test-serve/url-wire-unauthorized-before-malformed ()
+  "An unauthenticated malformed URL gets 401, not 400 (R2)."
+  (clime-test-serve--with-url-server #'ignore events
+    (should (equal 401 (car (clime-test-serve--url-request "/echo?a=%FF"))))
+    (should (= 0 clime-test-serve--url-calls))
+    (should-not clime-test-serve--url-inputs)
+    (should (equal '(("/echo" nil invalid-utf8)) (clime-test-serve--url-auth-view)))
+    (should (equal '(rejected) (mapcar #'clime-invocation-event-phase events)))))
+
+(ert-deftest clime-test-serve/url-wire-auth-inputs ()
+  "Auth sees the raw :path plus the decoded :segments and any :url-error.
+A logical path compares through :segments; the root dispatches."
+  (clime-test-serve--with-url-server #'always _events
+    (dolist (target '("/" "/admin" "/%61dmin" "/a%2Fb" "/a/%FF?q=1" "/a?q=%E"))
+      (clime-test-serve--url-request target))
+    (should (equal '(("/" nil nil) ("/admin" ("admin") nil) ("/%61dmin" ("admin") nil)
+                     ("/a%2Fb" ("a/b") nil) ("/a/%FF" nil invalid-utf8)
+                     ("/a" nil malformed-escape))
+                   (clime-test-serve--url-auth-view)))
+    (should (= 4 (length clime-test-serve--url-inputs)))))
+
+(ert-deftest clime-test-serve/url-wire-raw-allowlist ()
+  "A raw :path allowlist admits only the exact raw path.
+This is Organa's bootstrap shape: GET /app.html without a token."
+  (clime-test-serve--with-url-server
+      (lambda (info)
+        (or (and (eq (plist-get info :method) 'GET)
+                 (equal (plist-get info :path) "/app.html"))
+            (assq :X-TOKEN (plist-get info :headers))))
+      _events
+    (should-not (equal 401 (car (clime-test-serve--url-request "/app.html"))))
+    (dolist (target '("/%61pp.html" "//app.html" "/app.html/"))
+      (should (equal 401 (car (clime-test-serve--url-request target))))
+      (should-not (equal 401 (car (clime-test-serve--url-request
+                                   target "GET" '(("X-Token" . "t")))))))))
+
+(ert-deftest clime-test-serve/url-wire-absolute-form ()
+  "An absolute-form target: the raw query is still decoded once (c).
+Auth's :path stays the raw method-entry path; routing is not claimed."
+  (clime-test-serve--with-url-server #'always _events
+    (let ((origin (format "http://127.0.0.1:%d" clime-test-serve--url-port)))
+      (clime-test-serve--url-request (concat origin "/echo?a=%C3%A9&b=%2526"))
+      (should (equal (concat origin "/echo")
+                     (plist-get (car clime-test-serve--url-auth) :path)))
+      (should (equal '((a "\u00e9" query) (b "%26" query))
+                     (car clime-test-serve--url-inputs))))))
+
+(ert-deftest clime-test-serve/url-wire-repeated-key-last-wins ()
+  "Repeated query keys reach the handler last-wins, in wire order."
+  (clime-test-serve--with-url-server #'always _events
+    (let ((response (clime-test-serve--url-request "/echo?a=1&a=2")))
+      (should (equal 200 (car response)))
+      (should (string-match-p "echo:(\"2\" " (nth 2 response))))))
+
+(ert-deftest clime-test-serve/url-wire-ascii-twin ()
+  "Handler-visible ASCII values match the trunk characterization (K5)."
+  (clime-test-serve--with-url-server #'always _events
+    (dolist (case '(("/echo?a=1&b=two&flag" . "echo:(\"1\" \"two\" nil nil t)")
+                    ("/echo?a=hello%20world&b=%2Ffoo" . "echo:(\"hello world\" \"/foo\" nil nil nil)")
+                    ("/item/abc/show" . "item:\"abc\"")))
+      (let ((response (clime-test-serve--url-request (car case))))
+        (should (equal (list 200 (cdr case))
+                       (list (car response) (string-trim-right (nth 2 response)))))))))
+
+(ert-deftest clime-test-serve/url-wire-urlencoded-form-twin ()
+  "Urlencoded body inputs are as at trunk: values, order and source.
+The body's q follows the query's q, so the body wins the collision."
+  (clime-test-serve--with-url-server #'always _events
+    (let ((response (clime-test-serve--url-request
+                     "/echo?q=1" "POST"
+                     '(("Content-Type" . "application/x-www-form-urlencoded"))
+                     "a=1&b=x+y&c=%2526&q=body")))
+      (should (equal '((q "1" query) (q "body" query) (c "%26" query)
+                       (b "x y" query) (a "1" query))
+                     (car clime-test-serve--url-inputs)))
+      (should (equal 200 (car response)))
+      (should (string-match-p "echo:(\"1\" \"x y\" \"%26\" \"body\" nil)"
+                              (nth 2 response))))))
+
+(ert-deftest clime-test-serve/url-wire-multipart-form-twin ()
+  "Multipart body inputs are as at trunk: the legacy part shape."
+  (clime-test-serve--with-url-server #'always _events
+    (clime-test-serve--url-request
+     "/echo?q=1" "POST" '(("Content-Type" . "multipart/form-data; boundary=XyZ"))
+     (concat "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n"
+             "--XyZ\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nw\303\251\r\n"
+             "--XyZ--\r\n"))
+    (should (equal '((q "1" query)
+                     (a ((content . "hello") (name . "a")) query)
+                     (q ((content . "w\303\251") (name . "q")) query))
+                   (car clime-test-serve--url-inputs)))))
+
+(ert-deftest clime-test-serve/url-wire-query-isolated-from-forms ()
+  "The query is decoded once and never mixed with form params.
+An encoded delimiter stays inside its query value, and a request
+without headers has no form inputs."
+  (clime-test-serve--with-url-server #'always _events
+    (clime-test-serve--url-request
+     "/echo?a=x%26b%3Dy" "POST"
+     '(("Content-Type" . "application/x-www-form-urlencoded")) "c=1")
+    (should (equal '((a "x&b=y" query) (c "1" query))
+                   (car clime-test-serve--url-inputs)))
+    (let ((response (clime-test-serve--url-send "GET /echo?a=%2526 HTTP/1.0\r\n\r\n")))
+      (should (equal 200 (car response)))
+      (should (equal '((a "%26" query)) (car clime-test-serve--url-inputs))))))
+
+(ert-deftest clime-test-serve/url-wire-handler-sees-unicode ()
+  "The handler sees a non-ASCII query key, its value and a path argument
+as Unicode text, whether the URL is percent-encoded or raw octets."
+  (clime-test-serve--with-url-server #'always _events
+    (dolist (target '("/uni/caf%C3%A9/show?k%C3%A9y=%F0%9F%98%80"
+                      "/uni/caf\303\251/show?k\303\251y=\360\237\230\200"))
+      (let ((response (clime-test-serve--url-request target)))
+        (should (equal '(200 "uni:((99 97 102 233) (128512))")
+                       (list (car response) (string-trim-right (nth 2 response)))))))
+    (should (= 2 clime-test-serve--url-calls))))
+
+(ert-deftest clime-test-serve/url-wire-logical-deny ()
+  "A logical-path policy on :segments refuses every spelling of a path."
+  (clime-test-serve--with-url-server
+      (lambda (info) (not (equal '("admin") (plist-get info :segments))))
+      _events
+    (dolist (target '("/admin" "/%61dmin" "/admin/"))
+      (should (equal 401 (car (clime-test-serve--url-request target)))))
+    (should (= 0 clime-test-serve--url-calls))
+    (should-not clime-test-serve--url-inputs)
+    (should (equal 200 (car (clime-test-serve--url-request "/open"))))
+    (should (= 1 clime-test-serve--url-calls))))
+
+(ert-deftest clime-test-serve/web-server-accessors-required ()
+  "A loaded web-server lacking a required accessor is refused by name.
+The check also covers a web-server loaded before Clime, and it runs
+before any listener is started."
+  (skip-unless (featurep 'clime-serve))
+  (clime-test-serve--require-web-server)
+  (clime-serve--ensure-web-server)
+  (dolist (accessor clime-serve--web-server-accessors)
+    (let ((starts 0) (clime-serve--servers nil))
+      (cl-letf (((symbol-function accessor) nil)
+                ((symbol-function 'ws-start)
+                 (lambda (&rest _) (cl-incf starts) nil)))
+        (let ((message (error-message-string
+                        (should-error (clime-serve clime-test--serve-url-app
+                                                   :port clime-test-serve--url-port)))))
+          (should (string-search (symbol-name accessor) message))
+          (should (string-search "make submodules" message))
+          (should (= 0 starts)))))))
 
 (provide 'clime-serve-tests)
 ;;; clime-serve-tests.el ends here

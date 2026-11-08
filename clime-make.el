@@ -47,7 +47,7 @@ Signals `clime-usage-error' on the first invalid entry."
               (list (format "invalid --env value %S (expected NAME=VALUE with safe characters)" e))))))
 
 
-(defconst clime-make--shebang-version "2"
+(defconst clime-make--shebang-version "3"
   "Shebang format version, independent of `clime-version'.
 Bumped when the polyglot launcher structure changes.")
 
@@ -128,14 +128,83 @@ combined list (may be nil)."
   (append (when no-jit (list clime-make--no-jit-eval))
           eval-forms))
 
-(defun clime-make--make-shebang (env-vars load-paths resolve &optional pre-evals)
+(defun clime-make--launcher-duration (value)
+  "Return VALUE as positive decimal seconds for a baked launcher policy.
+VALUE may be a number or a decimal string.  Signal `clime-usage-error'
+instead of interpolating unsupported duration syntax into a shell header."
+  (let ((text (if (numberp value) (number-to-string value) value)))
+    (unless (and (stringp text)
+                 (string-match-p "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\'" text)
+                 (string-match-p "[1-9]" text))
+      (signal 'clime-usage-error (list "launcher timeout must be positive decimal seconds")))
+    (let* ((parts (split-string text "\\."))
+           (whole (replace-regexp-in-string "\\`0+" "" (car parts)))
+           (limit (number-to-string clime-cli-timeout-max-seconds)))
+      (unless (and (<= (length whole) (length limit))
+                   (<= (string-to-number whole) clime-cli-timeout-max-seconds)
+                   (or (< (string-to-number whole) clime-cli-timeout-max-seconds)
+                       (not (string-match-p "[1-9]" (or (cadr parts) "")))))
+        (signal 'clime-usage-error
+                (list (format "launcher timeout must be at most %s seconds" limit)))))
+    text))
+
+(defun clime-make--timeout-shell (default-policy)
+  "Return the shared shell prefix for optional DEFAULT-POLICY.
+DEFAULT-POLICY is nil or a plist with :timeout and optional :kill-after.
+Current CLI and installer callers pass nil.  The data seam lets a future
+app policy feed this same enforcer without another parser or supervisor.
+The result has no physical newlines or `load-path' tokens: line-2 readers
+must continue seeing exactly one Emacs command and its original metadata."
+  (when default-policy
+    (unless (and (proper-list-p default-policy)
+                 (zerop (% (length default-policy) 2))
+                 (plist-member default-policy :timeout)
+                 (cl-loop for (key _value) on default-policy by #'cddr
+                          always (memq key '(:timeout :kill-after))))
+      (signal 'clime-usage-error (list "invalid launcher default policy"))))
+  (let ((bound (if default-policy
+                   (clime-make--launcher-duration (plist-get default-policy :timeout))
+                 ""))
+        (grace (if (plist-member default-policy :kill-after)
+                   (clime-make--launcher-duration (plist-get default-policy :kill-after))
+                 "5")))
+    (concat
+     "_clime_timeout_tool=; _clime_timeout_bound='" bound "'; "
+     "_clime_timeout_grace='" grace "s'; "
+     (format "_clime_timeout_usage() { printf '%%s\\n' 'Usage error: --timeout requires 0 < SECONDS <= %d, only before application arguments (see --help)' >&2; exit 2; }; " clime-cli-timeout-max-seconds)
+     "case ${1-} in "
+     "--timeout) test \"$#\" -ge 2 || _clime_timeout_usage; _clime_timeout_bound=$2; test -n \"$_clime_timeout_bound\" || _clime_timeout_usage; shift 2;; "
+     "--timeout=*) _clime_timeout_bound=${1#--timeout=}; test -n \"$_clime_timeout_bound\" || _clime_timeout_usage; shift;; "
+     "esac; "
+     "if test -n \"$_clime_timeout_bound\"; then "
+     "case ${1-} in --timeout|--timeout=*) _clime_timeout_usage;; esac; "
+     "case $_clime_timeout_bound in "
+     "*[!0-9.]*|.*|*.|*.*.*) _clime_timeout_usage;; "
+     "esac; "
+     "case $_clime_timeout_bound in *[1-9]*) ;; *) _clime_timeout_usage;; esac; "
+     "_clime_timeout_whole=${_clime_timeout_bound%%.*}; "
+     "_clime_timeout_whole=${_clime_timeout_whole#\"${_clime_timeout_whole%%[!0]*}\"}; "
+     (format "test \"${#_clime_timeout_whole}\" -le %d && test \"${_clime_timeout_whole:-0}\" -le %d || _clime_timeout_usage; "
+             (length (number-to-string clime-cli-timeout-max-seconds)) clime-cli-timeout-max-seconds)
+     (format "if test \"$_clime_timeout_whole\" = %d; then case $_clime_timeout_bound in *.*) case ${_clime_timeout_bound#*.} in *[1-9]*) _clime_timeout_usage;; esac;; esac; fi; " clime-cli-timeout-max-seconds)
+     "for _clime_timeout_name in gtimeout timeout; do "
+     "_clime_timeout_candidate=$(command -v \"$_clime_timeout_name\") || continue; "
+     "case $(\"$_clime_timeout_candidate\" --version 2>/dev/null) in "
+     "*'GNU coreutils'*) _clime_timeout_tool=$_clime_timeout_candidate; break;; esac; done; "
+     "if test -z \"$_clime_timeout_tool\"; then "
+     "printf '%s\\n' 'clime launcher: --timeout requires GNU coreutils gtimeout or timeout on PATH (see --help)' >&2; exit 125; fi; "
+     "fi; ")))
+
+(defun clime-make--make-shebang (env-vars load-paths resolve &optional pre-evals default-policy)
   "Build a two-line polyglot shebang string.
 ENV-VARS is a list of \"NAME=VALUE\" strings.
 LOAD-PATHS is a string of formatted -L flags (may be empty).
 PRE-EVALS is a list of raw elisp form strings injected as `--eval'
 tokens immediately after `-Q' and before the load paths / lexical-load
-loop, so they run before the app's first source load.  When nil, the
-emitted shebang is byte-identical to the no-injection form.
+loop, so they run before the app's first source load.
+DEFAULT-POLICY is an optional (:timeout SECONDS :kill-after SECONDS) plist
+for the shared enforcer; nil leaves the launcher unbounded unless the
+caller supplies leading --timeout SECONDS or --timeout=SECONDS.
 When RESOLVE is non-nil, prepend symlink resolution via `realpath'
 so relative load paths work through symlink chains.  In this mode,
 load paths should use \"$D\" (resolved dirname) instead of
@@ -169,17 +238,18 @@ the lexical flag."
                      "(error(princ(format \\\"clime-sh!: load error: %S\\\\n\\\" err)"
                      " #'external-debugging-output)(kill-emacs 1))))\""))
          (pre-eval-form
-          (if pre-evals
-              (mapconcat (lambda (form)
-                           (format " --eval \"%s\"" (clime-make--shell-dquote form)))
-                         pre-evals "")
-            "")))
-    (format "#!/bin/sh\n\":\"; %s%sexec emacs --batch -Q%s%s %s -- \"$@\" # clime-sh!:v%s -*- mode: emacs-lisp; lexical-binding: t; -*-\n"
-            resolve-prefix env-prefix pre-eval-form load-paths eval-form clime-make--shebang-version)))
+          (concat
+           " --eval \"(setq clime-run--launcher-timeout t)\""
+           (mapconcat (lambda (form)
+                        (format " --eval \"%s\"" (clime-make--shell-dquote form)))
+                      pre-evals ""))))
+    (format "#!/bin/sh\n\":\"; %s%s%sexec ${_clime_timeout_tool:+\"$_clime_timeout_tool\" --verbose \"--kill-after=$_clime_timeout_grace\" \"$_clime_timeout_bound\"} emacs --batch -Q%s%s %s -- \"$@\" # clime-sh!:v%s -*- mode: emacs-lisp; lexical-binding: t; -*-\n"
+            (clime-make--timeout-shell default-policy) resolve-prefix env-prefix
+            pre-eval-form load-paths eval-form clime-make--shebang-version)))
 
-(defun clime-make--write-shebang (target env-vars load-paths force &optional resolve pre-evals)
+(defun clime-make--write-shebang (target env-vars load-paths force &optional resolve pre-evals default-policy)
   "Write a shebang to TARGET file, handling existing headers.
-ENV-VARS, LOAD-PATHS, RESOLVE, and PRE-EVALS are passed to
+ENV-VARS, LOAD-PATHS, RESOLVE, PRE-EVALS, and DEFAULT-POLICY are passed to
 `clime-make--make-shebang'.
 If TARGET has a clime-tagged shebang with a newer format version,
 signal an error (use FORCE to override).
@@ -188,7 +258,7 @@ replace it (return \"updated\").
 If TARGET has a non-clime shebang and FORCE is non-nil, replace it.
 If TARGET has a non-clime shebang and FORCE is nil, signal an error.
 If TARGET has no shebang, prepend one (return \"done\")."
-  (let ((shebang (clime-make--make-shebang env-vars load-paths resolve pre-evals))
+  (let ((shebang (clime-make--make-shebang env-vars load-paths resolve pre-evals default-policy))
         (action nil))
     (with-temp-buffer
       (insert-file-contents target)
@@ -257,15 +327,23 @@ done
   EC_ARGS+=(--server-file \"$EMACS_SERVER_FILE\")
 
 # Write null-delimited args
-printf '%%s\\0' \"${APP_ARGS[@]}\" > \"$DIR/argv\"
+printf '%%s\\0' ${APP_ARGS[@]+\"${APP_ARGS[@]}\"} > \"$DIR/argv\"
 
-# Capture stdin if data is available on a non-tty fd
-if [[ ! -t 0 ]] && read -t 0; then
+# Buffer stdin for the `-' sentinel: read to EOF when stdin is not a
+# terminal and an argument is \"-\" or \"--NAME=-\"
+WANT_STDIN=
+for a in ${APP_ARGS[@]+\"${APP_ARGS[@]}\"}; do
+  case \"$a\" in
+    -) WANT_STDIN=1 ;;
+    --*=*) if [[ \"${a#*=}\" == - ]]; then WANT_STDIN=1; fi ;;
+  esac
+done
+if [[ -n \"$WANT_STDIN\" && ! -t 0 ]]; then
   cat > \"$DIR/in\"
 fi
 
 # Dispatch via emacsclient
-EC_OUT=$(emacsclient \"${EC_ARGS[@]}\" --eval \\
+EC_OUT=$(emacsclient ${EC_ARGS[@]+\"${EC_ARGS[@]}\"} --eval \\
   \"(progn (dolist (p %s) (add-to-list 'load-path p)) (require 'clime-run) (clime-run-client '%s \\\"$DIR\\\" :load-path %s :file %s))\" \\
   2>&1) || {
   if [[ \"$EC_OUT\" == *\"connect\"* || \"$EC_OUT\" == *\"server file\"* || \"$EC_OUT\" == *\"No such file\"* ]]; then
@@ -283,7 +361,20 @@ EC_OUT=$(emacsclient \"${EC_ARGS[@]}\" --eval \\
 exit \"$(cat \"$DIR/exit\" 2>/dev/null || echo 1)\"
 "
   "Template for the emacsclient bash wrapper.
-Format args: LOAD-PATHS APP-SYM LOAD-PATHS APP-FILE.")
+Format args: LOAD-PATHS APP-SYM LOAD-PATHS APP-FILE.
+Array expansions read ${A[@]+\"${A[@]}\"}: under `set -u', bash before
+4.4, including macOS /bin/bash 3.2, treats an empty array as unbound.
+
+Emacs cannot read the wrapper's stdin, so the wrapper buffers it into
+DIR/in before dispatch.  It does so when stdin is not a terminal and an
+application argument is exactly \"-\" or is \"--NAME=-\" (the value after
+the first \"=\" is exactly \"-\").  It then reads stdin to EOF, so dispatch
+waits for the writer to finish, and waits indefinitely on a pipe that
+never closes.  The rule is a superset of the parser's stdin sentinel:
+it also fires for tokens the parser takes literally, such as \"-\" after
+--help, \"--NAME=-\" after \"--\", or an unknown \"--NAME=-\" option.
+Without such an argument stdin is not read.  The rule does not poll for
+available input, which bash 3.2's `read -t 0' never reports.")
 
 (defun clime-make--bash-escape-quotes (str)
   "Escape double quotes in STR for embedding in a bash double-quoted string."
@@ -951,6 +1042,11 @@ CTX is the clime context."
     (clime-opt force ("--force" "-f") :from make-force)
 
     (clime-handler (ctx) (clime-make--skill-handler ctx))))
+
+(defun clime-make-main ()
+  "Run the Clime CLI once in batch mode.
+Loading this library only defines the application; launchers own dispatch."
+  (clime-run-batch clime-make))
 
 (provide 'clime-make)
 ;;; clime-make.el ends here

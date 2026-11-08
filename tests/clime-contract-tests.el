@@ -342,10 +342,11 @@
       (should-not (string-match-p "\\\"name\\\":\\\"mcp-only\\\"" http))
       (should (string-match-p "\\\"flags\\\":\\[\\\"--mode\\\",\\\"-m\\\"\\]"
                               http))
-      ;; The contract represents inline metadata, but this refactor keeps the
-      ;; adapters' existing omission until clime-e5lt is separately approved.
-      (should-not (string-match-p "--inline" skill))
-      (should-not (string-match-p "--inline" http)))))
+      ;; Options of a command's inline groups parse at the command's
+      ;; position, so the shared contract now projects them to both
+      ;; adapters (0.9.0 lifted the earlier deliberate omission).
+      (should (string-match-p "--inline" skill))
+      (should (string-match-p "\\\"flags\\\":\\[\\\"--inline\\\"\\]" http)))))
 
 (provide 'clime-contract-tests)
 ;;; clime-contract-tests.el ends here

@@ -124,16 +124,69 @@ Returns nil when PATH is unavailable under POLICY."
   (cl-find path (apply #'clime-contract-nodes app policy)
            :key #'cdr :test #'equal))
 
+(defun clime-contract--inline-descendants (group)
+  "Return GROUP's inline child groups and their inline descendants, in order."
+  (cl-mapcan (lambda (entry)
+               (let ((child (cdr entry)))
+                 (when (and (clime-group-p child) (clime-node-inline child))
+                   (cons child (clime-contract--inline-descendants child)))))
+             (clime-group-children group)))
+
+(defun clime-contract--conformer-groups (node)
+  "Return the inline groups below command NODE, at any depth.
+`clime-mutex' and `clime-zip' expand to inline groups on the command, and
+inline groups may nest; all their options parse at the command's
+position.  Only a command qualifies as NODE: a branch node's inline
+children are separate contract nodes.  Inline groups are themselves
+branches, so the descent past the command uses
+`clime-contract--inline-descendants'."
+  (when (and (clime-group-p node) (not (clime-branch-p node)))
+    (clime-contract--inline-descendants node)))
+
 ;;;###autoload
 (defun clime-contract-options (node &rest policy)
-  "Return NODE's declaration options allowed by POLICY visibility."
+  "Return the declaration options parsed at NODE, allowed by POLICY visibility.
+For a command these are its own options followed by those of its inline
+conformer groups (`clime-mutex', `clime-zip'), in declaration order."
   (setq policy (clime-contract--validate-policy policy))
   (unless (clime-node-p node)
     (error "clime-contract: NODE must be a clime node"))
   (cl-remove-if-not
    (lambda (option)
      (clime-contract--option-visible-p option (plist-get policy :visibility)))
-   (clime-node-options node)))
+   (append (clime-node-options node)
+           (cl-mapcan (lambda (group) (copy-sequence (clime-node-options group)))
+                      (clime-contract--conformer-groups node)))))
+
+;;;###autoload
+(defun clime-contract-option-constraints (node &rest policy)
+  "Return the declared option constraints of command NODE under POLICY.
+Each constraint comes from a conformer group's `clime-conform-spec'
+\(see `clime-check-exclusive' and `clime-check-paired') and is a plist
+\(:kind KIND :options OPTIONS :required REQUIRED), where KIND is
+`exclusive' or `paired' and OPTIONS are the member options visible under
+POLICY, in declaration order.  A constraint with fewer than two visible
+members states nothing and is omitted."
+  (setq policy (clime-contract--validate-policy policy))
+  (let ((visibility (plist-get policy :visibility))
+        (constraints '()))
+    (dolist (group (clime-contract--conformer-groups node))
+      (let ((conform (clime-node-conform group)))
+        (dolist (fn (if (functionp conform) (list conform) conform))
+          (when-let* ((spec (and (symbolp fn) (get fn 'clime-conform-spec)))
+                      (options (cl-remove-if-not
+                                (lambda (option)
+                                  (and (memq (clime-option-name option)
+                                             (plist-get spec :members))
+                                       (clime-contract--option-visible-p
+                                        option visibility)))
+                                (clime-node-options group))))
+            (when (cdr options)
+              (push (list :kind (plist-get spec :kind)
+                          :options options
+                          :required (plist-get spec :required))
+                    constraints))))))
+    (nreverse constraints)))
 
 (defun clime-contract--scope-option-owners (node &optional owner)
   "Return declaration (OPTION . OWNER) pairs from NODE and inline groups.

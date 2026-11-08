@@ -8,7 +8,9 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: a moving image label silently changed the coreutils
+    # implementation under the launcher --timeout tests (bd:clime-zijh).
+    runs-on: ubuntu-26.04
     strategy:
       matrix:
         emacs-version: ['29.1', '29.4', '30.1']
@@ -21,6 +23,36 @@ jobs:
         with:
           version: ${{ matrix.emacs-version }}
 
+      # Ubuntu 26.04's default timeout is uutils; the launcher --timeout
+      # enforcer accepts only GNU coreutils, which this image ships as
+      # gnutimeout.  Remove the shim once the probe knows that name
+      # (bd:clime-55fr).  GITHUB_PATH applies from the next step on.
+      - name: Provide GNU coreutils timeout as gtimeout
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnu-coreutils
+          gnutimeout=$(command -v gnutimeout)
+          gnu_bin="$RUNNER_TEMP/gnu-bin"
+          mkdir -p "$gnu_bin"
+          ln -s "$gnutimeout" "$gnu_bin/gtimeout"
+          echo "$gnu_bin" >> "$GITHUB_PATH"
+
+      # Fail before make rather than let the timeout tests skip unseen.
+      - name: Require GNU timeout on PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool=$(command -v gtimeout) || { echo "::error::no gtimeout on PATH" >&2; exit 1; }
+          version=$("$tool" --version)
+          identity=${version%%$'\n'*}
+          printf 'timeout tool: %s\ntimeout identity: %s\n' "$tool" "$identity"
+          case $identity in
+            *'GNU coreutils'*) ;;
+            *) echo "::error::gtimeout is not GNU coreutils: $identity" >&2; exit 1 ;;
+          esac
+
       - name: Byte-compile
         run: make compile
 
@@ -31,7 +63,7 @@ jobs:
         run: make dist
 
       - name: Build executables (for integration tests)
-        run: make bin/clime-make bin/greeter bin/pkm
+        run: make bin/clime-make bin/clime bin/greeter bin/pkm
 
-      - name: Test
-        run: make test
+      - name: Exhaustive test inventory
+        run: make test-full

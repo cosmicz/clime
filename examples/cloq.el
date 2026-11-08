@@ -45,7 +45,7 @@
 
   ;; ── Root Options ──────────────────────────────────────────────────
 
-  (clime-output-format json ("--json") :help "Output as JSON")
+  (clime-output-format json ("--json") :help "Output an ok/data/error JSON envelope")
 
   (clime-opt verbose ("-v" "--verbose")
     :count :help "Increase verbosity")
@@ -111,7 +111,8 @@
             (message "cloq: %d hit%s" (length results)
                      (if (= 1 (length results)) "" "s")))
           (dolist (h results)
-            (clime-out `((heading . ,h)) :text h))))))
+            (clime-out `((heading . ,h)) :text h))
+          (when (eq (clime-out-format) 'json) [])))))
 
   ;; ── tags ──────────────────────────────────────────────────────────
 
@@ -134,7 +135,8 @@
                        (cl-pushnew tag all-tags :test #'string=))))))))
           (setq all-tags (sort all-tags #'string<))
           (dolist (tag all-tags)
-            (clime-out `((tag . ,tag)) :text tag))))))
+            (clime-out `((tag . ,tag)) :text tag))
+          (when (eq (clime-out-format) 'json) [])))))
 
   ;; ── Shortcuts ─────────────────────────────────────────────────────
 

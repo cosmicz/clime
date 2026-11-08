@@ -424,9 +424,9 @@ Guards against the load-path fix regressing missing-argument handling."
 
 ;;; ─── Shebang Error Handling ─────────────────────────────────────────────
 
-(ert-deftest clime-test-integration/shebang-version-is-2 ()
-  "clime-make--shebang-version is 2 (error handling added)."
-  (should (equal "2" clime-make--shebang-version)))
+(ert-deftest clime-test-integration/shebang-version-is-3 ()
+  "Version 3 adds the shared leading timeout option to generated headers."
+  (should (equal "3" clime-make--shebang-version)))
 
 (ert-deftest clime-test-integration/shebang-contains-error-handler ()
   "Generated shebang catches errors, not just end-of-file."
@@ -1128,6 +1128,34 @@ ENTRY-CODE is the entrypoint body after the Entrypoint marker."
     (should (string-match-p "mutually exclusive\\|cannot be used together\\|only one"
                             (cdr result)))))
 
+(defun clime-test-integration--pkm-env (&rest pairs)
+  "Return `process-environment' without PKM_* vars, plus PAIRS (\"K=V\")."
+  (append pairs
+          (cl-remove-if (lambda (e) (string-prefix-p "PKM_" e))
+                        process-environment)))
+
+(ert-deftest clime-test-integration/pkm-runner-env-is-prefixed-suffix ()
+  "The pkm example's --runner reads PKM_RUNNER, as its epilog says.
+String :env stays a suffix under :env-prefix; the example declares RUNNER."
+  (load (expand-file-name "examples/pkm.el" clime-test--project-root) nil t)
+  (let ((runner (lambda (env)
+                  (let ((process-environment
+                         (apply #'clime-test-integration--pkm-env env)))
+                    (plist-get (clime-parse-result-params
+                                (clime-parse pkm '("run" "build")))
+                               'runner)))))
+    (should (equal (funcall runner '("PKM_RUNNER=zsh")) "zsh"))
+    (should-not (funcall runner '("PKM_PKM_RUNNER=node"))))
+  (let* ((process-environment (clime-test-integration--pkm-env))
+         (help (with-output-to-string (clime-run pkm '("run" "--help"))))
+         (skill (progn (require 'clime-skill)
+                       (clime-skill-render
+                        (clime-skill-manifest pkm :command "pkm")))))
+    (should (string-search "[$PKM_RUNNER]" help))
+    (should (string-search "env: $PKM_RUNNER" skill))
+    (should-not (string-search "PKM_PKM_RUNNER" help))
+    (should-not (string-search "PKM_PKM_RUNNER" skill))))
+
 (ert-deftest clime-test-integration/pkm-missing-required-arg ()
   "pkm install without package name reports a usage error."
   (let* ((pkm clime-test--pkm)
@@ -1439,12 +1467,13 @@ Catches the extra-paren bug that caused Invalid read syntax at runtime."
 (ert-deftest clime-test-integration/preeval-injected-after-Q-before-load ()
   "A pre-eval form is emitted after -Q and before -L/load evals."
   (let ((sb (clime-make--make-shebang nil "-L /tmp/x" nil '("(setq aaa 1)"))))
-    (should (string-search "-Q --eval \"(setq aaa 1)\"" sb))
+    (should (string-search "--eval \"(setq aaa 1)\"" sb))
     ;; ordering: injected eval < load path < lexical-load loop
     (let ((i-eval (string-search "(setq aaa 1)" sb))
           (i-path (string-search "-L /tmp/x" sb))
           (i-load (string-search "with-temp-buffer" sb)))
       (should (and i-eval i-path i-load))
+      (should (< (string-search "-Q" sb) i-eval))
       (should (< i-eval i-path))
       (should (< i-path i-load)))))
 
@@ -1587,7 +1616,10 @@ full-file read in the shebang helpers)."
       (clime-test--run-make (list "init" "--eval" long-form app-file)))
      (should (> (length (clime-test--make-shebang-line2 app-file)) 512))
      (should (clime-make--clime-shebang-p app-file))
-     (should (= 2 (clime-make--shebang-file-version app-file)))
+     ;; This writer emits the current format (v3 adds launcher timeout),
+     ;; rather than a fixed legacy header fixture.
+     (should (= (string-to-number clime-make--shebang-version)
+                (clime-make--shebang-file-version app-file)))
      ;; round-trips: re-init updates it, strip removes it
      (should (string-match-p
               "updated"
@@ -1638,7 +1670,8 @@ left in a split/corrupt state."
       :type 'clime-usage-error)
      ;; tag still detected at the right version; update + strip still work
      (should (clime-make--clime-shebang-p app-file))
-     (should (= 2 (clime-make--shebang-file-version app-file)))
+     (should (= (string-to-number clime-make--shebang-version)
+                (clime-make--shebang-file-version app-file)))
      (should (string-match-p
               "updated"
               (clime-make--init-handler

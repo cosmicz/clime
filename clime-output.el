@@ -34,6 +34,8 @@
 (require 'json)
 (require 'clime-core)
 
+(declare-function clime-result-exit-code "clime-run" (result))
+
 ;;; ─── JSON Encoding ────────────────────────────────────────────────────
 
 (defun clime-json-encode (data)
@@ -125,40 +127,68 @@ Always encodes via the active format's encoder."
 
 ;;; ─── Finalize ─────────────────────────────────────────────────────────
 
-(defun clime-out--finalize-default (items retval errors)
-  "Default finalize: wrap output for emission.
+(defun clime-out--bounded-details (details)
+  "Return DETAILS whole within 4096 encoded UTF-8 bytes, or a marker.
+The bound covers emitted JSON data, not the work of constructing it."
+  (condition-case nil
+      (let ((bytes (string-bytes (encode-coding-string (clime-json-encode details) 'utf-8))))
+        (if (<= bytes 4096) details
+          `((truncated . t) (encoded-bytes . ,bytes))))
+    (error '((unavailable . t)))))
+
+(defun clime-out--default-buffered-p (format)
+  "Return non-nil when FORMAT uses default buffered boundary rendering.
+Custom finalizers and error callbacks retain ownership of their output."
+  (and (not (clime-output-format-streaming format))
+       (null (clime-output-format-finalize format))
+       (eq (clime-output-format-error-handler format) #'clime--default-output-error)))
+
+(defun clime-out--finalize-default (items retval errors &optional result)
+  "Wrap buffered output in exactly ok, data and error members.
 ITEMS is a list of accumulated `clime-out' items (may be nil).
 RETVAL is the handler's return value.
 ERRORS is a list of error strings (may be nil).
-Returns data to encode, or nil for no output.
+RESULT, when supplied, is the canonical outcome and typed-error authority.
+Without RESULT, ERRORS use the fixed reason clime-out-error.
+Successful ITEMS always form a vector and override RETVAL.  Empty success
+has null data.  Failure discards payload; non-nil details are bounded."
+  (let* ((failure (if result (/= 0 (clime-result-exit-code result)) errors))
+         (typed (and failure
+                     (if result (clime-dispatch-response-error result)
+                       (list :reason 'clime-out-error :message (format "%s" (car errors))))))
+         (details (plist-get typed :details)))
+    `((ok . ,(if failure :json-false t))
+      (data . ,(unless failure (if items (vconcat items) retval)))
+      (error . ,(when failure
+                  (append (list (cons 'reason (plist-get typed :reason))
+                                (cons 'message (plist-get typed :message)))
+                          (when details
+                            (list (cons 'details (clime-out--bounded-details details))))))))))
 
-Priority: errors > items > retval.
-- errors non-nil → ((error . first-msg))
-- items 2+       → [item1, item2, ...]
-- items 1        → bare item
-- retval non-nil → ((success . t) (data . retval))
-- all nil        → nil"
-  (cond
-   (errors
-    (let ((first (car errors)))
-      (if (and (listp first) (assq 'error first))
-          first
-        `((error . ,first)))))
-   (items
-    (if (cdr items) (vconcat items) (car items)))
-   (retval
-    `((success . t) (data . ,retval)))))
+(defun clime-out--finalize-accepts-result-p (fn)
+  "Return non-nil when finalizer FN accepts a fourth RESULT argument.
+True only for a fixed maximum of at least four with at most four required
+arguments.  `&rest' finalizers deliberately keep the three-argument call so
+an existing variadic finalizer never gains an extra positional argument."
+  (let ((arity (func-arity fn)))
+    (and (<= (car arity) 4)
+         (integerp (cdr arity))
+         (>= (cdr arity) 4))))
 
-(defun clime-out--flush (finalize retval)
+(defun clime-out--flush (finalize retval &optional result)
   "Flush accumulated output using FINALIZE function.
-FINALIZE receives (items retval errors) and returns data to encode.
+FINALIZE receives (items retval errors) and returns data to encode; a
+finalizer that accepts four arguments also receives RESULT, the canonical
+pre-render `clime-dispatch-response' (borrowed, read-only).
 Defaults to `clime-out--finalize-default'.
 RETVAL is the handler's return value (passed through to finalize).
 Reads items from `clime-out--items' and errors from `clime-out--errors'."
   (let* ((items clime-out--items)
          (errors clime-out--errors)
          (fn (or finalize #'clime-out--finalize-default))
-         (data (funcall fn items retval errors)))
+         (data (if (clime-out--finalize-accepts-result-p fn)
+                   (funcall fn items retval errors result)
+                 (funcall fn items retval errors))))
     (setq clime-out--items nil)
     (setq clime-out--errors nil)
     (when data

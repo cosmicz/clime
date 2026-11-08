@@ -678,9 +678,9 @@
   (should (string-match-p "^[0-9]+\\.[0-9]+\\.[0-9]" clime-version)))
 
 (ert-deftest clime-test-version/release-candidate ()
-  "The 0.8.0 release candidate exposes its exact package version."
+  "The 0.9.0 release candidate exposes its exact package version."
   (require 'clime)
-  (should (equal clime-version "0.8.0")))
+  (should (equal clime-version "0.9.0")))
 
 ;;; ─── Merge Template ────────────────────────────────────────────────────
 

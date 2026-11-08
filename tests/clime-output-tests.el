@@ -250,52 +250,62 @@
   "Default finalize: errors present → error envelope."
   (let ((result (clime-out--finalize-default
                  '(((x . 1))) "retval" '("fail"))))
-    (should (equal (cdr (assq 'error result)) "fail"))))
+    (should (equal (clime-test-json-member 'message
+                   (clime-test-json-error (json-encode result))) "fail"))))
 
 (ert-deftest clime-test-output/finalize-default-structured-error ()
-  "Default finalize: structured errors pass through as the error envelope."
+  "Legacy error objects become messages, not a passthrough envelope."
   (let* ((error '((error . "fail") (phase . "swarm-membership")))
          (result (clime-out--finalize-default nil nil (list error))))
-    (should (equal result error))))
+    (let ((typed (clime-test-json-error (json-encode result))))
+      (should (equal (clime-test-json-member 'reason typed) "clime-out-error"))
+      (should (equal (clime-test-json-member 'message typed) (format "%s" error)))
+      (should-not (assq 'phase result)))))
 
 (ert-deftest clime-test-output/finalize-default-multi-items ()
   "Default finalize: 2+ items → JSON array."
   (let ((result (clime-out--finalize-default
                  '(((a . 1)) ((b . 2))) nil nil)))
-    (should (vectorp result))
-    (should (= (length result) 2))))
+    (let ((data (clime-test-json-success-data (json-encode result))))
+      (should (vectorp data))
+      (should (= (length data) 2)))))
 
 (ert-deftest clime-test-output/finalize-default-single-item ()
-  "Default finalize: 1 item → bare object."
+  "Default finalize: one item remains an array under data."
   (let ((result (clime-out--finalize-default
                  '(((key . "val"))) nil nil)))
-    (should (not (vectorp result)))
-    (should (equal (cdr (assq 'key result)) "val"))))
+    (let ((data (clime-test-json-success-data (json-encode result))))
+      (should (vectorp data))
+      (should (= 1 (length data)))
+      (should (equal (cdr (assq 'key (aref data 0))) "val")))))
 
 (ert-deftest clime-test-output/finalize-default-retval ()
   "Default finalize: no items, retval → success envelope."
   (let ((result (clime-out--finalize-default nil "hello" nil)))
-    (should (equal (cdr (assq 'success result)) t))
+    (should (equal (cdr (assq 'ok result)) t))
     (should (equal (cdr (assq 'data result)) "hello"))))
 
 (ert-deftest clime-test-output/finalize-default-nil ()
-  "Default finalize: all nil → nil (no output)."
-  (should-not (clime-out--finalize-default nil nil nil)))
+  "Default finalize: all nil still emits successful null data."
+  (should-not (clime-test-json-success-data
+               (json-encode (clime-out--finalize-default nil nil nil)))))
 
 (ert-deftest clime-test-output/finalize-errors-trump-items ()
   "Default finalize: errors take priority over items and retval."
   (let ((result (clime-out--finalize-default
                  '(((x . 1)) ((y . 2))) "retval" '("fail"))))
-    (should (equal (cdr (assq 'error result)) "fail"))
+    (should (equal (clime-test-json-member 'message
+                   (clime-test-json-error (json-encode result))) "fail"))
     (should-not (assq 'x result))
-    (should-not (assq 'data result))))
+    (should-not (cdr (assq 'data result)))))
 
 (ert-deftest clime-test-output/finalize-items-trump-retval ()
   "Default finalize: items take priority over retval."
   (let ((result (clime-out--finalize-default
                  '(((buffered . t))) "ignored" nil)))
-    (should (equal (cdr (assq 'buffered result)) t))
-    (should-not (assq 'data result))))
+    (let ((data (clime-test-json-success-data (json-encode result))))
+      (should (equal (cdr (assq 'buffered (aref data 0))) t))
+      (should (= 1 (length data))))))
 
 ;;; ─── Flush ─────────────────────────────────────────────────────────
 
@@ -308,31 +318,32 @@
     (push '((name . "b")) clime-out--items)
     (push '((name . "a")) clime-out--items)
     (let* ((output (with-output-to-string (clime-out--flush nil nil)))
-           (parsed (json-read-from-string (string-trim output))))
+           (parsed (clime-test-json-success-data output)))
       (should (vectorp parsed))
       (should (= (length parsed) 2))
       (should (equal (cdr (assq 'name (aref parsed 0))) "a"))
       (should (equal (cdr (assq 'name (aref parsed 1))) "b")))))
 
 (ert-deftest clime-test-output/flush-single-item ()
-  "Flush with single item produces bare object."
+  "Flush with single item produces a one-item data array."
   (let ((clime-out--active-format
          (clime-make-output-format :name 'json :flags '("--json")))
         (clime-out--items (list '((key . "val"))))
         (clime-out--errors nil))
     (let* ((output (with-output-to-string (clime-out--flush nil nil)))
-           (parsed (json-read-from-string (string-trim output))))
-      (should (not (vectorp parsed)))
-      (should (equal (cdr (assq 'key parsed)) "val")))))
+           (parsed (clime-test-json-success-data output)))
+      (should (vectorp parsed))
+    (should (= 1 (length parsed)))
+      (should (equal (cdr (assq 'key (aref parsed 0))) "val")))))
 
 (ert-deftest clime-test-output/flush-empty ()
-  "Flush with no items and no retval produces no output."
+  "Flush with no items and no retval emits successful null data."
   (let ((clime-out--active-format
          (clime-make-output-format :name 'json :flags '("--json")))
         (clime-out--items nil)
         (clime-out--errors nil))
     (let ((output (with-output-to-string (clime-out--flush nil nil))))
-      (should (equal output "")))))
+      (should-not (clime-test-json-success-data output)))))
 
 (ert-deftest clime-test-output/flush-retval-when-no-items ()
   "Flush with retval and no items produces success envelope."
@@ -341,8 +352,8 @@
         (clime-out--items nil)
         (clime-out--errors nil))
     (let* ((output (with-output-to-string (clime-out--flush nil "hello")))
-           (parsed (json-read-from-string (string-trim output))))
-      (should (equal (cdr (assq 'success parsed)) t))
+           (parsed (clime-test-json-envelope output)))
+      (should (equal (cdr (assq 'ok parsed)) t))
       (should (equal (cdr (assq 'data parsed)) "hello")))))
 
 (ert-deftest clime-test-output/flush-errors-suppress-items ()
@@ -352,8 +363,8 @@
         (clime-out--items (list '((x . 1))))
         (clime-out--errors (list "fail")))
     (let* ((output (with-output-to-string (clime-out--flush nil nil)))
-           (parsed (json-read-from-string (string-trim output))))
-      (should (equal (cdr (assq 'error parsed)) "fail"))
+           (parsed (clime-test-json-error output)))
+      (should (equal (cdr (assq 'message parsed)) "fail"))
       (should-not (assq 'x parsed)))))
 
 (ert-deftest clime-test-output/flush-custom-finalize ()
@@ -403,12 +414,12 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("multi" "--json"))))
                      (should (= code 0)))))
-         (parsed (json-read-from-string (string-trim output))))
+         (parsed (clime-test-json-success-data output)))
     (should (vectorp parsed))
     (should (= (length parsed) 2))))
 
-(ert-deftest clime-test-output/run-json-single-output-bare ()
-  "clime-run with single clime-out call emits bare object."
+(ert-deftest clime-test-output/run-json-single-output-array ()
+  "clime-run with single clime-out call emits a one-item data array."
   (let* ((cmd (clime-make-command
                :name "one"
                :handler (lambda (_ctx)
@@ -419,9 +430,10 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("one" "--json"))))
                      (should (= code 0)))))
-         (parsed (json-read-from-string (string-trim output))))
-    (should (not (vectorp parsed)))
-    (should (equal (cdr (assq 'key parsed)) "val"))))
+         (parsed (clime-test-json-success-data output)))
+    (should (vectorp parsed))
+    (should (= 1 (length parsed)))
+    (should (equal (cdr (assq 'key (aref parsed 0))) "val"))))
 
 (ert-deftest clime-test-output/run-json-return-value-when-no-output ()
   "clime-run wraps return value in success envelope when no output calls."
@@ -433,8 +445,8 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("ret" "--json"))))
                      (should (= code 0)))))
-         (parsed (json-read-from-string (string-trim output))))
-    (should (equal (cdr (assq 'success parsed)) t))
+         (parsed (clime-test-json-envelope output)))
+    (should (equal (cdr (assq 'ok parsed)) t))
     (should (equal (cdr (assq 'data parsed)) "hello"))))
 
 (ert-deftest clime-test-output/run-json-output-takes-precedence-over-return ()
@@ -449,11 +461,11 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("both" "--json"))))
                      (should (= code 0)))))
-         (parsed (json-read-from-string (string-trim output))))
-    (should (equal (cdr (assq 'buffered parsed)) t))))
+         (parsed (clime-test-json-success-data output)))
+    (should (equal (cdr (assq 'buffered (aref parsed 0))) t))))
 
-(ert-deftest clime-test-output/run-json-nil-return-no-output ()
-  "clime-run with nil handler result produces no output."
+(ert-deftest clime-test-output/run-json-nil-return-envelope ()
+  "clime-run with nil handler result emits successful null data."
   (let* ((cmd (clime-make-command :name "quiet"
                                    :handler (lambda (_ctx) nil)))
          (app (clime-make-app :name "t" :version "1" :json-mode t
@@ -461,7 +473,7 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("quiet" "--json"))))
                      (should (= code 0))))))
-    (should (equal output ""))))
+    (should-not (clime-test-json-success-data output))))
 
 (ert-deftest clime-test-output/run-json-numeric-return ()
   "clime-run with --json wraps numeric handler result."
@@ -519,8 +531,8 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("fail" "--json"))))
                      (should (= code 1)))))
-         (parsed (json-read-from-string (string-trim output))))
-    (should (equal (cdr (assq 'error parsed)) "handler fail"))))
+         (parsed (clime-test-json-error output)))
+    (should (equal (cdr (assq 'message parsed)) "handler fail"))))
 
 (ert-deftest clime-test-output/run-handler-error-suppresses-items ()
   "Handler error + buffered items → error wins, items suppressed."
@@ -538,7 +550,7 @@
          (lines (split-string (string-trim output) "\n" t)))
     ;; Single line: error envelope only
     (should (= (length lines) 1))
-    (should (equal (cdr (assq 'error (json-read-from-string (car lines))))
+    (should (equal (cdr (assq 'message (clime-test-json-error (car lines))))
                    "handler fail"))))
 
 (ert-deftest clime-test-output/run-handler-error-suppresses-retval ()
@@ -555,7 +567,7 @@
                      (should (= code 1)))))
          (lines (split-string (string-trim output) "\n" t)))
     (should (= (length lines) 1))
-    (should (equal (cdr (assq 'error (json-read-from-string (car lines)))) "bad"))))
+    (should (equal (cdr (assq 'message (clime-test-json-error (car lines)))) "bad"))))
 
 (ert-deftest clime-test-output/run-signal-error-via-finalize ()
   "Signal (error ...) caught, routed through finalize."
@@ -567,8 +579,8 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("boom" "--json"))))
                      (should (= code 1)))))
-         (parsed (json-read-from-string (string-trim output))))
-    (should (string-match-p "kaboom" (cdr (assq 'error parsed))))))
+         (parsed (clime-test-json-error output)))
+    (should (string-match-p "kaboom" (cdr (assq 'message parsed))))))
 
 (ert-deftest clime-test-output/run-signal-preserves-buffer ()
   "Signal error preserves buffered items for finalize."
@@ -600,8 +612,8 @@
     (should (equal (cdr (assq 'error parsed)) "kaboom"))
     (should (vectorp (cdr (assq 'partial parsed))))))
 
-(ert-deftest clime-test-output/run-usage-error-immediate ()
-  "Usage errors emit immediately (pre-handler, not through finalize)."
+(ert-deftest clime-test-output/run-usage-error-finalized ()
+  "Usage errors use the default finalizer even before the handler."
   (let* ((cmd (clime-make-command :name "show"
                                    :handler #'ignore
                                    :args (list (clime-make-arg :name 'id))))
@@ -610,8 +622,8 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("show" "--json"))))
                      (should (= code 2)))))
-         (parsed (json-read-from-string (string-trim output))))
-    (should (stringp (cdr (assq 'error parsed))))))
+         (parsed (clime-test-json-error output)))
+    (should (stringp (cdr (assq 'message parsed))))))
 
 (ert-deftest clime-test-output/run-handler-error-exit-code-1 ()
   "Handler calling clime-out-error results in exit code 1."
@@ -655,7 +667,7 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("ok" "--json"))))
                      (should (= code 0)))))
-         (parsed (json-read-from-string (string-trim output))))
+         (parsed (clime-test-json-success-data output)))
     (should (vectorp parsed))
     (should (= (length parsed) 2))))
 
@@ -691,8 +703,8 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("greet" "--json"))))
                      (should (= code 0)))))
-         (parsed (json-read-from-string (string-trim output))))
-    (should (equal (cdr (assq 'success parsed)) t))
+         (parsed (clime-test-json-envelope output)))
+    (should (equal (cdr (assq 'ok parsed)) t))
     (should (equal (cdr (assq 'data parsed)) "hi"))))
 
 (ert-deftest clime-test-output/format-custom-finalize ()
@@ -871,7 +883,7 @@
          (output (with-output-to-string
                    (let ((code (clime-run app '("list" "--json"))))
                      (should (= code 0)))))
-         (parsed (json-read-from-string (string-trim output))))
+         (parsed (clime-test-json-success-data output)))
     (should (vectorp parsed))
     (should (= (length parsed) 2))
     (should (= (cdr (assq 'n (aref parsed 0))) 1))))

@@ -1,0 +1,216 @@
+#!/bin/sh
+# Generic publication helper for mk/install.mk.  Consumer metadata is passed
+# by the fragment; this script never invokes a consumer Make target.
+set -eu
+
+marker='clime-install-v1'
+action=${1-}
+app=${APP-}
+entry=${ENTRY-}
+feature=${FEATURE-}
+entry_function=${ENTRY_FUNCTION-}
+modules=${MODULES-}
+lib_dirs=${LIB_DIRS-}
+resources=${RESOURCES-}
+smoke=${INSTALL_SMOKE---help}
+prefix=${PREFIX-}
+bindir=${BINDIR-}
+datadir=${DATADIR-}
+build_emacs=${EMACS-}
+clime_install_root=${CLIME_INSTALL_ROOT-}
+
+refuse() {
+  printf 'clime install: REFUSE reason=%s path=%s\n' "$1" "$2" >&2
+  exit 2
+}
+
+present() {
+  test -e "$1" || test -L "$1"
+}
+
+require_value() {
+  test -n "$2" || refuse "missing-$1" '<metadata>'
+}
+
+canonical_emacs() {
+  command -v "$1" 2>/dev/null | xargs realpath
+}
+
+runtime=${datadir}/${app}
+launcher=${bindir}/${app}
+parent=$(dirname "$runtime")
+
+case "$action" in
+  install|verify)
+    require_value APP "$app"
+    require_value ENTRY "$entry"
+    require_value FEATURE "$feature"
+    require_value ENTRY_FUNCTION "$entry_function"
+    require_value MODULES "$modules"
+    require_value PREFIX "$prefix"
+    require_value BINDIR "$bindir"
+    require_value DATADIR "$datadir"
+    require_value EMACS "$build_emacs"
+    require_value CLIME_INSTALL_ROOT "$clime_install_root"
+    ;;
+  uninstall)
+    require_value APP "$app"
+    require_value BINDIR "$bindir"
+    require_value DATADIR "$datadir"
+    ;;
+  *)
+    refuse invalid-action "$action"
+    ;;
+esac
+
+owned_runtime() {
+  test -d "$runtime" && test ! -L "$runtime" \
+    && test -f "$runtime/.clime-install" \
+    && test ! -L "$runtime/.clime-install" \
+    && printf '%s\n' "$marker" | LC_ALL=C cmp -s - "$runtime/.clime-install"
+}
+
+owned_launcher() {
+  test -L "$launcher" \
+    && test "$(realpath "$launcher")" = "$(realpath "$runtime/bin/$app")"
+}
+
+check_existing() {
+  if present "$runtime" && ! owned_runtime; then
+    refuse unowned-runtime "$runtime"
+  fi
+  if present "$launcher" && ! owned_launcher; then
+    refuse foreign-launcher "$launcher"
+  fi
+}
+
+case "$action" in
+  uninstall)
+    owned_runtime || refuse unowned-runtime "$runtime"
+    owned_launcher || refuse foreign-launcher "$launcher"
+    rm "$launcher"
+    rm -rf "$runtime"
+    printf 'Uninstalled: %s\n' "$app"
+    exit 0
+    ;;
+  verify)
+    owned_runtime || refuse unowned-runtime "$runtime"
+    owned_launcher || refuse foreign-launcher "$launcher"
+    verify_root=$(mktemp -d "$(dirname "$runtime")/.clime-install-verify.XXXXXX")
+    cleanup_verify() { status=$?; rm -rf "$verify_root"; trap - EXIT HUP INT TERM; exit "$status"; }
+    trap cleanup_verify EXIT HUP INT TERM
+    mkdir "$verify_root/home" "$verify_root/tmp"
+    env -u EMACSLOADPATH -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME \
+      -u XDG_STATE_HOME HOME="$verify_root/home" TMPDIR="$verify_root/tmp" \
+      "$launcher" $smoke
+    exit 0
+    ;;
+esac
+
+check_existing
+launcher_emacs=$(canonical_emacs emacs) || refuse emacs-mismatch emacs
+selected_emacs=$(canonical_emacs "$build_emacs") || refuse emacs-mismatch "$build_emacs"
+test "$launcher_emacs" = "$selected_emacs" || refuse emacs-mismatch "$build_emacs"
+
+mkdir -p "$parent" "$bindir"
+stage=$(mktemp -d "$parent/.clime-install-stage.XXXXXX")
+old=$stage.old
+tmp_link=$bindir/.clime-install-link.$$
+phase=stage
+
+cleanup() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  set +e
+  rm -f "$tmp_link"
+  if test "$phase" = committed; then
+    rm -rf "$old"
+    exit "$status"
+  fi
+  if test "$phase" = publish && test ! -e "$stage" && test -e "$runtime"; then
+    mv "$runtime" "$stage" || :
+  fi
+  if test -e "$old" && ! present "$runtime"; then
+    mv "$old" "$runtime" || :
+  fi
+  rm -rf "$stage"
+  test "$status" -ne 0 || status=1
+  exit "$status"
+}
+trap cleanup EXIT HUP INT TERM
+
+copy_declared_file() {
+  source=$1
+  test -f "$source" && test ! -L "$source" || refuse missing-declared-file "$source"
+  destination=$stage/$source
+  mkdir -p "$(dirname "$destination")"
+  cp "$source" "$destination"
+}
+
+for dir in $lib_dirs; do
+  test -d "$dir" && test ! -L "$dir" || refuse missing-declared-dependency "$dir"
+done
+
+# LIB_DIRS declares runtime load roots only.  The staged closure is exactly
+# MODULES plus RESOURCES: recursively copying a source directory would carry
+# test trees, git metadata, and stale bytecode into the published runtime.
+declared_files=''
+for file in $modules $resources; do
+  case " $declared_files " in
+    *" $file "*) refuse duplicate-declared-file "$file" ;;
+  esac
+  declared_files="$declared_files $file"
+  copy_declared_file "$file"
+done
+
+test -f "$stage/$entry" || refuse entry-not-declared "$entry"
+printf '%s\n' "$marker" > "$stage/.clime-install"
+
+mkdir -p "$stage/bin"
+CLIME_INSTALL_TARGET="$stage/bin/$app" FEATURE="$feature" \
+  ENTRY_FUNCTION="$entry_function" LIB_DIRS="$lib_dirs" \
+  "$selected_emacs" --batch -Q -L "$clime_install_root" -L "$clime_install_root/tools" \
+  --eval '(setq native-comp-enable-subr-trampolines nil)' \
+  -l clime-install-launcher --eval '(clime-install-launcher-write-from-environment)'
+chmod 755 "$stage/bin/$app"
+
+elisp_files=''
+for file in $modules; do
+  case "$file" in *.el) elisp_files="$elisp_files $file";; esac
+done
+test -n "$elisp_files" || refuse no-elisp-modules '<metadata>'
+(cd "$stage" && env -u EMACSLOADPATH "$selected_emacs" --batch -Q \
+  $(for dir in . $lib_dirs; do printf '%s ' "-L $dir"; done) \
+  --eval '(setq native-comp-jit-compilation nil native-comp-enable-subr-trampolines nil)' \
+  -f batch-byte-compile $elisp_files)
+
+# Record the actual staged runtime inventory after launcher generation and
+# compilation.  This lets a reviewer compare the manifest to publication
+# bytes, rather than trusting the input declaration alone.
+{
+  printf '%s\n' "app=$app" "entry=$entry" "feature=$feature" \
+    "entry_function=$entry_function" "lib_dirs=$lib_dirs"
+  (cd "$stage" && find . \( -type f -o -type l \) ! -name .clime-install-manifest -print | LC_ALL=C sort | \
+    sed 's|^./|file=|')
+} > "$stage/.clime-install-manifest"
+
+verify_root=$(mktemp -d "$parent/.clime-install-verify.XXXXXX")
+mkdir "$verify_root/home" "$verify_root/tmp"
+(cd "$verify_root/tmp" && env -u EMACSLOADPATH -u XDG_CONFIG_HOME -u XDG_CACHE_HOME \
+  -u XDG_DATA_HOME -u XDG_STATE_HOME HOME="$verify_root/home" TMPDIR="$verify_root/tmp" \
+  "$stage/bin/$app" $smoke)
+rm -rf "$verify_root"
+test "${CLIME_INSTALL_FAIL_AFTER_VERIFY-}" != 1 \
+  || refuse injected-stage-failure "$stage"
+
+phase=publish
+if present "$runtime"; then mv "$runtime" "$old"; fi
+test "${CLIME_INSTALL_FAIL_DURING_PUBLISH-}" != after-displace \
+  || refuse injected-publish-failure "$runtime"
+mv "$stage" "$runtime"
+test "${CLIME_INSTALL_FAIL_DURING_PUBLISH-}" != after-runtime \
+  || refuse injected-publish-failure "$runtime"
+ln -s "$runtime/bin/$app" "$tmp_link"
+mv -f "$tmp_link" "$launcher"
+phase=committed
+printf 'Installed: %s -> %s\n' "$launcher" "$runtime/bin/$app"

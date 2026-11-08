@@ -34,17 +34,50 @@
 (declare-function ws-start "web-server" (handlers port &optional log-buffer &rest extra))
 (declare-function ws-response-header "web-server" (process code &rest headers))
 (declare-function ws-stop "web-server" (server))
+(declare-function ws-request-raw-query "web-server" (request))
+(declare-function ws-request-form-params "web-server" (request))
+
+(defconst clime-serve--directory
+  (let ((file (or load-file-name buffer-file-name)))
+    (and file (file-name-directory file)))
+  "Directory this file was loaded from, captured at load time.
+`load-file-name' is dynamic: when a server later starts it holds whatever
+the outer loader bound, such as a built clime-make script's own path.")
+
+(defun clime-serve--web-server-directory ()
+  "Return the vendored lib/web-server directory, or nil when there is none.
+Look beside the loaded clime-serve file, then beside the file
+`locate-library' finds.  A missing candidate is skipped, so a
+single-file distribution (no lib/ beside it) simply yields nil."
+  (cl-some (lambda (dir)
+             (when dir
+               (let ((ws (expand-file-name "lib/web-server" dir)))
+                 (and (file-directory-p ws) ws))))
+           (list clime-serve--directory
+                 (let ((lib (locate-library "clime-serve")))
+                   (and lib (file-name-directory lib))))))
+
+(defconst clime-serve--web-server-accessors
+  '(ws-request-raw-query ws-request-form-params)
+  "Public web-server request accessors clime-serve requires.
+They give the raw request query and the decoded body form params.")
 
 (defun clime-serve--ensure-web-server ()
-  "Ensure `web-server' is available, adding vendored path if needed."
+  "Ensure `web-server' is loaded, adding the vendored copy to `load-path'.
+Signal an error naming the remedies when it cannot be found, or when the
+web-server loaded, perhaps earlier by someone else, lacks one of
+`clime-serve--web-server-accessors'."
   (unless (featurep 'web-server)
-    (let* ((here (file-name-directory (or load-file-name
-                                         buffer-file-name
-                                         (locate-library "clime-serve"))))
-           (ws-dir (and here (expand-file-name "lib/web-server" here))))
-      (when (and ws-dir (file-directory-p ws-dir))
-        (add-to-list 'load-path ws-dir)))
-    (require 'web-server)))
+    (when-let* ((ws-dir (clime-serve--web-server-directory)))
+      (add-to-list 'load-path ws-dir))
+    (unless (require 'web-server nil t)
+      (error "clime-serve needs the web-server package: run `make submodules' \
+in a source checkout, or add its directory with -L")))
+  (when-let* ((missing (cl-remove-if #'fboundp clime-serve--web-server-accessors)))
+    (error "clime-serve needs a newer web-server: the loaded one lacks %s.  \
+Run `make submodules' in a source checkout, or load the web-server that \
+ships with this Clime"
+           (mapconcat #'symbol-name missing " and "))))
 
 ;;; ─── Customization ──────────────────────────────────────────────────────
 
@@ -58,20 +91,104 @@
 (defvar clime-serve--servers nil
   "Alist of (PORT . SERVER-PROCESS) for active servers.")
 
-;;; ─── Query String / JSON Body Parsing ───────────────────────────────────
+;;; ─── URL Codec ──────────────────────────────────────────────────────────
+
+;; The request-target's path and query are decoded here, exactly once, from
+;; the raw text web-server received.  Delimiters are split while still raw,
+;; so an encoded "&", "=" or "/" stays inside its component.  Each component
+;; must then be UTF-8 for Unicode scalar values; anything else is refused,
+;; never repaired.  This is Clime's acceptance policy, not a claim of strict
+;; URI syntax: raw non-ASCII octets pass the same validation as their
+;; percent-encoded form.  Body form params are web-server's and keep their
+;; legacy decoding; this codec makes no claim about them.
+
+(define-error 'clime-serve-malformed-url "Malformed request URL")
+
+(cl-defstruct (clime-serve--url (:constructor clime-serve--make-url)
+                                (:copier nil))
+  "A request URL decoded once by `clime-serve--decode-url'.
+Either ERROR is nil and SEGMENTS and QUERY hold the decoded URL, or ERROR
+is the refusal reason and both are nil.  A valid root has no SEGMENTS,
+though its QUERY may hold pairs."
+  (segments nil :read-only t
+            :documentation "Decoded path segments, empty ones dropped.")
+  (query nil :read-only t
+         :documentation "Decoded query pairs (NAME . VALUE) in wire order.")
+  (error nil :read-only t
+         :documentation "nil, `malformed-escape' or `invalid-utf8'."))
+
+(defun clime-serve--percent-decode (raw)
+  "Return the octets RAW denotes, as a unibyte string.
+Each \"%\" must start two hex digits, else signal
+`clime-serve-malformed-url' with reason `malformed-escape'.  Other octets,
+non-ASCII ones included, stand for themselves."
+  (let* ((raw (if (multibyte-string-p raw) (encode-coding-string raw 'utf-8-unix) raw))
+         (n (length raw)) (i 0) (octets nil))
+    (while (< i n)
+      (if (/= (aref raw i) ?%)
+          (progn (push (aref raw i) octets) (setq i (1+ i)))
+        (unless (and (<= (+ i 3) n)
+                     (string-match-p "\\`[[:xdigit:]][[:xdigit:]]"
+                                     (substring raw (1+ i) (+ i 3))))
+          (signal 'clime-serve-malformed-url '(malformed-escape)))
+        (push (string-to-number (substring raw (1+ i) (+ i 3)) 16) octets)
+        (setq i (+ i 3))))
+    (apply #'unibyte-string (nreverse octets))))
+
+(defun clime-serve--utf8-text (octets)
+  "Return OCTETS decoded as UTF-8 text, or signal `clime-serve-malformed-url'.
+The reason is `invalid-utf8' unless every character is a Unicode scalar
+value.  Line ends are kept as they are, and nothing is replaced or
+normalized, so a valid U+FFFD or U+FEFF is ordinary text."
+  ;; `decode-coding-string' never signals: invalid octets become eight-bit
+  ;; raw characters above #x10FFFF.  Plain `utf-8' would also rewrite CR LF.
+  (let ((text (decode-coding-string octets 'utf-8-unix)))
+    (dotimes (i (length text))
+      (let ((char (aref text i)))
+        (when (or (> char #x10FFFF) (<= #xD800 char #xDFFF))
+          (signal 'clime-serve-malformed-url '(invalid-utf8)))))
+    text))
+
+(defun clime-serve--decode-component (raw &optional plus)
+  "Decode one raw URL component RAW once into text.
+With PLUS, as in a query, a literal \"+\" is a space; %2B stays \"+\"."
+  (clime-serve--utf8-text
+   (clime-serve--percent-decode (if plus (string-replace "+" " " raw) raw))))
 
 (defun clime-serve--parse-query-string (qs)
-  "Parse query string QS into an alist of (KEY . VALUE) pairs.
-VALUE is nil for bare keys (no `=').  Returns nil for empty/nil QS."
+  "Decode raw query string QS into (NAME . VALUE) pairs in wire order.
+Fields split on raw \"&\", empty ones skipped, then at the first raw \"=\".
+A field without \"=\" has VALUE t, a flag; \"a=\" has VALUE \"\".  The
+empty name is kept.  Returns nil for an empty or nil QS.  Signals
+`clime-serve-malformed-url' when a component does not decode."
   (when (and qs (not (string-empty-p qs)))
-    (let ((pairs (split-string qs "&" t)))
-      (mapcar (lambda (pair)
-                (if (string-match-p "=" pair)
-                    (let ((parts (split-string pair "=" t)))
-                      (cons (url-unhex-string (car parts))
-                            (url-unhex-string (cadr parts))))
-                  (cons (url-unhex-string pair) t)))
-              pairs))))
+    (mapcar (lambda (field)
+              (let ((equals (string-search "=" field)))
+                (if equals
+                    (cons (clime-serve--decode-component (substring field 0 equals) t)
+                          (clime-serve--decode-component (substring field (1+ equals)) t))
+                  (cons (clime-serve--decode-component field t) t))))
+            (split-string qs "&" t))))
+
+(defun clime-serve--decode-url (path raw-query)
+  "Decode raw request PATH and RAW-QUERY once; return a `clime-serve--url'.
+PATH splits on raw \"/\" before decoding, so %2F stays in its segment, and
+\"+\" stays literal in a path.  A refusal of either part refuses both."
+  (condition-case err
+      (clime-serve--make-url
+       :segments (mapcar #'clime-serve--decode-component (split-string path "/" t))
+       :query (clime-serve--parse-query-string raw-query))
+    (clime-serve-malformed-url
+     (clime-serve--make-url :error (cadr err)))))
+
+(defun clime-serve--malformed-url-response (reason fmt)
+  "Return the 400 refusal for a URL refused with REASON, rendered in FMT.
+The message names the reason only; no request text is echoed."
+  (clime-serve--policy-response
+   400 (format "Malformed request URL: %s" reason) fmt nil
+   'clime-serve-malformed-url))
+
+;;; ─── JSON Body Parsing ─────────────────────────────────────────────────
 
 (defun clime-serve--parse-json-body (body)
   "Parse JSON BODY string into an alist of (KEY . VALUE) pairs.
@@ -313,7 +430,11 @@ Values are set with source `user'.  Returns updated VALUES."
     (cond
      ((and (clime-serve--policy-key-present-p policy :param-sources)
            (memq 'json-body (plist-get policy :param-sources))
-           (plist-get metadata :json-error))
+           (plist-get metadata :json-error)
+           (not (and (clime-serve--policy-key-present-p policy :max-body-bytes)
+                     (> body-bytes (plist-get policy :max-body-bytes)))))
+      ;; Oversized bodies fall through to the existing method and size checks.
+      ;; In-limit malformed JSON retains its original precedence.
       (clime-serve--policy-response
        400 (plist-get metadata :json-error) fmt nil
        'clime-serve-malformed-json))
@@ -565,11 +686,9 @@ allows a hidden command that remains serve-eligible to be inspected directly.")
               (clime-out (clime-serve--node-to-alist entry
                                                       clime-serve--contract-policy
                                                       detail-nodes))
-            ;; throw bypasses clime-run--execute's condition-case;
-            ;; dispatch catches it and returns 404
-            (throw 'clime-dispatch--not-found
-                   (format "Unknown command path: %s"
-                           (string-join path-segs "/")))))
+            (signal 'clime-not-found
+                    (list (format "Unknown command path: %s"
+                                  (string-join path-segs "/"))))))
       (let* ((nodes (clime-serve--command-contract app))
              (children (delq nil (mapcar (lambda (entry)
                                            (assq (cdr entry) nodes))
@@ -664,10 +783,24 @@ through the public `:default-format' argument of `clime-serve'."
           :body "Unauthorized\n"
           :content-type "text/plain; charset=utf-8")))
 
+(defun clime-serve--unauthorized-response (reply fmt)
+  "Return the dispatch result for unauthorized REPLY rendered in FMT."
+  (clime-make-dispatch-response
+   :outcome 'rejected
+   :body (plist-get reply :body)
+   :format fmt
+   :content-type (plist-get reply :content-type)
+   :error '(:type clime-serve-unauthorized :message "unauthorized")
+   :adapter-data (list :http-status (plist-get reply :status))))
+
 (defun clime-serve--auth-gate (auth request-info &optional fmt)
   "Return a 401 response plist when AUTH rejects REQUEST-INFO, else nil.
 AUTH is nil (no auth required) or a predicate of one argument, the
-REQUEST-INFO plist (:method :path :headers :body).  When AUTH is non-nil
+REQUEST-INFO plist (:method :path :headers :body :segments :url-error).
+:path is the raw request path, for exact raw allowlists; :segments is the
+decoded path, for logical-path policy, and is nil when :url-error names
+why the URL was refused.  :segments is shared with routing; read only.
+When AUTH is non-nil
 and the predicate returns nil the request is rejected with a 401 rendered
 in output format FMT (see `clime-serve--unauthorized'); callers MUST skip
 dispatch whenever this returns non-nil."
@@ -704,7 +837,13 @@ APP's formats via `clime-serve--resolve-format'.  Without it, bare routes
 use the app's default (text) output; a `.<ext>' suffix still overrides.
 
 AUTH, when non-nil, is a predicate called once per request BEFORE
-dispatch with a request-info plist (:method :path :headers :body).
+dispatch with a request-info plist (:method :path :headers :body
+:segments :url-error).  :path is the raw request path, unchanged, so an
+exact raw allowlist keeps working; :segments is the path decoded once as
+UTF-8, for logical-path policy.  It is the very list routing then uses,
+so AUTH must treat it as read-only.  When the URL does not decode, :segments
+is nil and :url-error names the reason (`malformed-escape' or
+`invalid-utf8'); a request AUTH accepts then gets 400 Bad Request.
 Returning nil rejects the request with 401 Unauthorized — rendered in
 DEFAULT-FORMAT, so a json default yields an application/json error
 envelope — and the handler is never run; a non-nil return lets the
@@ -737,9 +876,13 @@ Returns the server process object."
       server)))
 
 (defun clime-serve--header-value (headers name)
-  "Return case-insensitive HTTP header NAME from HEADERS."
-  (or (cdr (assoc-string name headers t))
-      (cdr (assoc (intern (concat ":" name)) headers))))
+  "Return the value of HTTP header NAME in HEADERS, or nil.
+web-server gives real headers as uppercase keyword keys and query or form
+parameters as string keys in the same alist.  NAME matches in any case
+through that keyword form, and string keys are never read, so a query
+parameter can neither supply nor shadow a header.  The first matching
+header wins."
+  (cdr (assq (intern (concat ":" (upcase name))) headers)))
 
 (defun clime-serve--method-url (headers)
   "Return (METHOD . URL) extracted from web-server HEADERS."
@@ -768,12 +911,12 @@ Returns the server process object."
                                      (error-message-string err))))))))
 
 (defun clime-serve--request-from-web-server
-    (method url headers body host port query-params)
-  "Build a normalized dispatch request from web-server request data."
-  (let* ((segments (mapcar #'url-unhex-string
-                           (cl-remove-if #'string-empty-p
-                                         (split-string url "/" t))))
-         (content-type (clime-serve--header-value headers "Content-Type"))
+    (method segments headers body host port params)
+  "Build a normalized dispatch request from web-server request data.
+SEGMENTS are the path segments `clime-serve--decode-url' decoded.  PARAMS
+are (NAME . VALUE) inputs, tagged `query': the decoded URL query, then
+web-server's form params, so a body value wins a collision."
+  (let* ((content-type (clime-serve--header-value headers "Content-Type"))
          (origin (clime-serve--header-value headers "Origin"))
          (fetch-site (clime-serve--header-value headers "Sec-Fetch-Site"))
          (metadata (list :method method
@@ -789,7 +932,7 @@ Returns the server process object."
      :surface 'serve
      :adapter 'http
      :path segments
-     :inputs (append (clime-serve--alist-inputs query-params 'query)
+     :inputs (append (clime-serve--alist-inputs params 'query)
                      json-inputs)
      :metadata metadata)))
 
@@ -798,7 +941,8 @@ Returns the server process object."
 DEFAULT-FORMAT, when non-nil, is a `clime-output-format' used for bare
 routes (no `.<ext>' suffix) and for rendering an AUTH rejection.  AUTH,
 when non-nil, is a request-info predicate enforced before dispatch (see
-`clime-serve'); a nil return yields a 401 and the handler is never run."
+`clime-serve'); a nil return yields a 401 and the handler is never run.
+A URL the codec refuses yields a 400 after AUTH accepts, before dispatch."
   (lambda (request)
     (let* ((process (with-no-warnings (slot-value request 'process)))
            (headers (with-no-warnings (slot-value request 'headers)))
@@ -806,25 +950,45 @@ when non-nil, is a request-info predicate enforced before dispatch (see
            (method-url (clime-serve--method-url headers))
            (method (car method-url))
            (url (cdr method-url))
+           ;; Decode the URL once, from the raw target; a refusal waits
+           ;; until auth has had its say.
+           (decoded (clime-serve--decode-url url (ws-request-raw-query request)))
            ;; Web-server-agnostic view handed to the auth predicate.
            (request-info (list :method method :path url
-                               :headers headers :body body))
+                               :headers headers :body body
+                               :segments (clime-serve--url-segments decoded)
+                               :url-error (clime-serve--url-error decoded)))
            (reject (clime-serve--auth-gate auth request-info default-format)))
-      (if reject
-          ;; Auth failed: respond (format-aware) 401 and never dispatch.
-          (clime-serve--send-response process reject)
-        (let* (;; web-server parses query params into headers as
-               ;; string-keyed entries; keyword keys are HTTP headers
-               (query-params (cl-remove-if-not
-                              (lambda (e) (stringp (car e)))
-                              headers))
+      (cond
+       (reject
+        ;; Auth failed: respond (format-aware) 401 and never dispatch.  The
+        ;; decision is made before normalization, body parsing or routing;
+        ;; the rejection is still one invocation.
+        (clime-dispatch-reject
+         app (clime-serve--unauthorized-response reject default-format)
+         :surface 'serve :adapter 'http)
+        (clime-serve--send-response process reject))
+       ((clime-serve--url-error decoded)
+        (clime-serve--send-response
+         process
+         (clime-serve--dispatch-response-plist
+          (clime-dispatch-reject
+           app (clime-serve--malformed-url-response
+                (clime-serve--url-error decoded) default-format)
+           :surface 'serve :adapter 'http))))
+       (t
+        (let* (;; The decoded URL query, then web-server's form params.  The
+               ;; form list is borrowed: `append' copies only the query part.
+               (params (append (clime-serve--url-query decoded)
+                               (ws-request-form-params request)))
                (dispatch-request
                 (clime-serve--request-from-web-server
-                 method url headers body (or host "127.0.0.1")
-                 (or port clime-serve-default-port) query-params))
+                 method (clime-serve--url-segments decoded) headers body
+                 (or host "127.0.0.1") (or port clime-serve-default-port)
+                 params))
                (result (clime-serve--dispatch-request
                         app dispatch-request default-format)))
-          (clime-serve--send-response process result))))))
+          (clime-serve--send-response process result)))))))
 
 (defun clime-serve-stop (&optional server)
   "Stop SERVER, or all clime servers if SERVER is nil."
