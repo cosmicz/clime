@@ -127,13 +127,10 @@ Always encodes via the active format's encoder."
 
 ;;; ─── Finalize ─────────────────────────────────────────────────────────
 
-(defun clime-out--bounded-details (details)
-  "Return DETAILS whole within 4096 encoded UTF-8 bytes, or a marker.
-The bound covers emitted JSON data, not the work of constructing it."
+(defun clime-out--encodable-details (details)
+  "Return DETAILS whole when JSON-encodable, otherwise an unavailable marker."
   (condition-case nil
-      (let ((bytes (string-bytes (encode-coding-string (clime-json-encode details) 'utf-8))))
-        (if (<= bytes 4096) details
-          `((truncated . t) (encoded-bytes . ,bytes))))
+      (progn (clime-json-encode details) details)
     (error '((unavailable . t)))))
 
 (defun clime-out--default-buffered-p (format)
@@ -143,6 +140,32 @@ Custom finalizers and error callbacks retain ownership of their output."
        (null (clime-output-format-finalize format))
        (eq (clime-output-format-error-handler format) #'clime--default-output-error)))
 
+(defconst clime-output-default-response-contract
+  '(:summary "Check ok before reading data.  Success has error=null; failure has data=null and error.reason/error.message with optional error.details.  Emitted items form a data array; otherwise data is the handler return.  Check the exit status; diagnostics belong on stderr."
+    :success-example "{\"ok\":true,\"data\":{\"value\":1},\"error\":null}"
+    :failure-example "{\"ok\":false,\"data\":null,\"error\":{\"reason\":\"refused\",\"message\":\"Refused\"}}")
+  "Canonical documentation of the default buffered response boundary.")
+
+(defun clime-output-response-contract (format)
+  "Return the static response contract of output FORMAT.
+The returned plist adds :kind (default, custom or unspecified).  Unknown
+encoders get logical examples, never a promise about serialized JSON.
+No output callback is executed.  Revalidate mutable declaration data."
+  (let ((declared (clime-output-format-response-contract format)))
+    (clime-output-validate-response-contract declared)
+    (cond
+     ((clime-out--default-buffered-p format)
+      (if (eq (clime-output-format-encoder format) #'clime--default-output-encode)
+          (cons :kind (cons 'default (copy-sequence clime-output-default-response-contract)))
+        (list :kind 'default
+              :summary (concat (plist-get clime-output-default-response-contract :summary)
+                               "  Serialization is encoder-specific; examples show logical fields.")
+              :success-example "ok=true; data=handler return or emitted items; error=null"
+              :failure-example "ok=false; data=null; error={reason,message,optional details}")))
+     (declared (cons :kind (cons 'custom (copy-sequence declared))))
+     (t (list :kind 'unspecified :summary
+              "Response contract is app-specific/unspecified; consult the application's guidance.")))))
+
 (defun clime-out--finalize-default (items retval errors &optional result)
   "Wrap buffered output in exactly ok, data and error members.
 ITEMS is a list of accumulated `clime-out' items (may be nil).
@@ -151,7 +174,7 @@ ERRORS is a list of error strings (may be nil).
 RESULT, when supplied, is the canonical outcome and typed-error authority.
 Without RESULT, ERRORS use the fixed reason clime-out-error.
 Successful ITEMS always form a vector and override RETVAL.  Empty success
-has null data.  Failure discards payload; non-nil details are bounded."
+has null data.  Failure discards payload; encodable details are preserved whole."
   (let* ((failure (if result (/= 0 (clime-result-exit-code result)) errors))
          (typed (and failure
                      (if result (clime-dispatch-response-error result)
@@ -163,7 +186,7 @@ has null data.  Failure discards payload; non-nil details are bounded."
                   (append (list (cons 'reason (plist-get typed :reason))
                                 (cons 'message (plist-get typed :message)))
                           (when details
-                            (list (cons 'details (clime-out--bounded-details details))))))))))
+                            (list (cons 'details (clime-out--encodable-details details))))))))))
 
 (defun clime-out--finalize-accepts-result-p (fn)
   "Return non-nil when finalizer FN accepts a fourth RESULT argument.

@@ -12,6 +12,8 @@ MODULES ?=
 LIB_DIRS ?=
 RESOURCES ?=
 INSTALL_SMOKE ?= --help
+INSTALL_PRE_EVAL ?=
+INSTALL_ACTIVE_LAUNCHER ?=
 PREFIX ?= $(HOME)
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
@@ -41,6 +43,13 @@ install: clime-install-check
 		BINDIR='$(BINDIR)' DATADIR='$(DATADIR)' EMACS='$(EMACS)' \
 		CLIME_INSTALL_ROOT='$(CLIME_INSTALL_ROOT)' \
 		'$(CLIME_INSTALL)' install
+
+# The app form is Lisp text, so it reaches the helper only through the
+# environment, never through recipe shell text.  Only install exports it:
+# verify-install checks the form baked into the installed runtime.
+install: export INSTALL_PRE_EVAL := $(INSTALL_PRE_EVAL)
+# Literal pathname data, never interpolated into recipe shell source.
+install: export INSTALL_ACTIVE_LAUNCHER := $(INSTALL_ACTIVE_LAUNCHER)
 
 verify-install: clime-install-check
 	@APP='$(APP)' ENTRY='$(ENTRY)' FEATURE='$(FEATURE)' \

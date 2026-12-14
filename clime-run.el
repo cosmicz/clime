@@ -21,6 +21,9 @@
 (require 'clime-output)
 (require 'clime-dotenv)
 
+(declare-function clime-telemetry-invocation-record "clime-telemetry" (event))
+(declare-function clime-telemetry--append-line "clime-telemetry" (file line))
+
 ;;; ─── Invocation Surface / Error Capture ────────────────────────────────
 
 (defvar clime-run--launcher-timeout nil
@@ -444,15 +447,93 @@ handler-returned response is recorded by its semantic value."
 (defun clime-run--fire-invocation (app event)
   "Fire `:on-invocation' hooks on APP with the `clime-invocation-event' EVENT.
 Each hook is called inside `condition-case'; errors are reported via
-`message' and never propagate or alter the outcome.  No-op when APP has
-no hooks."
+`message' and never propagate or alter the outcome.  After the hooks,
+unless one set `inhibit-host-log' on EVENT, the event goes to the host
+invocation journal, which writes only when the host opted in; an APP with
+no hooks still reaches it.  No-op when APP is nil."
   (when app
     (dolist (hook (clime-app-on-invocation app))
       (condition-case err
           (funcall hook event)
         (error
          (message "clime: on-invocation hook error: %s"
-                  (error-message-string err)))))))
+                  (error-message-string err)))))
+    ;; After every app hook, so a hook's veto is final; one fire per event.
+    (unless (clime-invocation-event-inhibit-host-log event)
+      (clime-run--write-host-journal event))))
+
+;;; ─── Host Invocation Journal ────────────────────────────────────────────
+;;
+;; The host opts in to full invocation records by provisioning the private
+;; directory STATE/clime/invocations, STATE being XDG_STATE_HOME when it is
+;; an absolute path and ~/.local/state otherwise.  Every app built on this
+;; Clime then appends one full record per finalized invocation, whatever its
+;; working directory, without any per-project configuration.  An absent
+;; directory is the off switch: nothing is touched and nothing is printed.
+;; A present destination that is not owner-private is refused, never
+;; repaired, with one bounded diagnostic; command output and exit status
+;; never depend on the journal.
+
+(defconst clime-run--host-journal-file "events.jsonl"
+  "Fixed journal name, so no event field ever becomes a filename.")
+
+(defun clime-run--host-journal-directory ()
+  "Return the local host invocation directory, or nil when it is not local.
+The name is built with file name handlers disabled, so a remote state home
+or HOME is never contacted; a name some handler would claim is not local."
+  (let* ((state (getenv "XDG_STATE_HOME"))
+         (directory
+          (let ((file-name-handler-alist nil))
+            (expand-file-name "clime/invocations"
+                              (if (and state (file-name-absolute-p state))
+                                  state
+                                (expand-file-name "~/.local/state"))))))
+    (unless (find-file-name-handler directory 'file-attributes)
+      directory)))
+
+(defun clime-run--host-journal-unsafe (file kind)
+  "Return why FILE is no private KIND (`directory' or `file'), else nil.
+FILE's own attributes are read, so a symbolic link is reported, not followed.
+A file must be regular: a FIFO, socket or device is the wrong type."
+  (let ((attributes (file-attributes file 'integer)))
+    (cond
+     ((stringp (file-attribute-type attributes))
+      (format "%s is a symbolic link" kind))
+     ((not (string-prefix-p (if (eq kind 'directory) "d" "-")
+                            (file-attribute-modes attributes)))
+      (format "%s has the wrong file type" kind))
+     ((/= (file-attribute-user-id attributes) (user-uid))
+      (format "%s is not owned by this user" kind))
+     ((/= 0 (logand (file-modes file 'nofollow) #o077))
+      (format "%s is not private" kind)))))
+
+(defun clime-run--write-host-journal (event)
+  "Append EVENT's full record to the host journal when the host opted in.
+Every step, from locating the directory on, is contained: a failure prints
+one refusal line and never reaches the command's output or exit status."
+  (condition-case err
+      (let ((directory (clime-run--host-journal-directory)))
+        (if (not directory)
+            (message "clime: invocation journal refused (state home is not local)")
+          (let ((file-name-handler-alist nil)
+                (journal (expand-file-name clime-run--host-journal-file directory)))
+            ;; `file-attributes' also sees a dangling symlink, which is refused.
+            (when (file-attributes directory)
+              (let ((reason (or (clime-run--host-journal-unsafe directory 'directory)
+                                (and (file-attributes journal)
+                                     (clime-run--host-journal-unsafe journal 'file)))))
+                (if reason
+                    (message "clime: invocation journal refused (%s)" reason)
+                  (require 'clime-telemetry)
+                  (let ((line (concat (json-encode
+                                       (clime-telemetry-invocation-record event))
+                                      "\n"))
+                        (create-lockfiles nil))
+                    ;; A journal created here is private from its first byte.
+                    (with-file-modes #o600
+                      (clime-telemetry--append-line journal line)))))))))
+    ;; The condition symbol only: its data can carry supplied values.
+    (error (message "clime: invocation journal refused (%s)" (car err)))))
 
 (defun clime-run--complete-invocation (app event &optional skip-lifecycle)
   "Deliver finalized EVENT for APP directly or through an adapter finalizer.
@@ -583,6 +664,49 @@ Exit codes: 0 = success/help/version, 1 = runtime error, 2 = usage error."
 
 ;;; ─── Public API ────────────────────────────────────────────────────────
 
+(defvar clime-run--exit-code-override nil
+  "Exit code requested with `clime-run-set-exit-code', or nil.
+Each `clime-run' binds it to nil, so a request never leaks across runs or
+out of a nested run.  Only `clime-run' consults it.")
+
+(defun clime-run-set-exit-code (code)
+  "Ask the current `clime-run' to exit with CODE after a successful run.
+CODE is an integer process status from 0 to 255.  It takes effect only when
+the outcome is `completed', i.e. the handler returned normally with a
+success outcome: usage errors keep 2, and signalled or typed failures keep
+their Clime status.  The terminal lifecycle event carries the final code.
+Outside `clime-run' (serve, MCP, `clime-run-from-values') it has no effect.
+Return CODE."
+  (unless (and (integerp code) (<= 0 code 255))
+    (signal 'wrong-type-argument (list '(integer 0 255) code)))
+  (setq clime-run--exit-code-override code))
+
+(defun clime-run--final-exit-code (result)
+  "Return RESULT's process exit code, honouring a success-only override."
+  (if (and clime-run--exit-code-override
+           (eq (clime-dispatch-response-outcome result) 'completed))
+      clime-run--exit-code-override
+    (clime-result-exit-code result)))
+
+(defun clime-run--call-around (app thunk)
+  "Call THUNK through APP's `:around' wrapper and return THUNK's value.
+THUNK runs at most once: a second call signals without dispatching again,
+and a wrapper that never calls it signals after returning."
+  (let ((around (clime-app-around app)))
+    (if (null around)
+        (funcall thunk)
+      (let ((called nil)
+            (value nil))
+        (funcall around
+                 (lambda ()
+                   (when called
+                     (error "clime-run: :around called its thunk more than once"))
+                   (setq called t
+                         value (funcall thunk))))
+        (unless called
+          (error "clime-run: :around returned without calling its thunk"))
+        value))))
+
 (defun clime--collect-output-formats (node)
   "Collect output-format structs declared on NODE and its descendants.
 NODE's own formats come first, so app-level (root) formats take precedence
@@ -603,6 +727,10 @@ subtrees) for a flag present in ARGV.  Returns the matching
                          (clime-option-flags fmt)))
               (clime--collect-output-formats app)))
 
+(defvar clime-run--batch-entry nil
+  "Non-nil until the `clime-run' started by `clime-run-batch' claims it.
+That run parses its argv as launcher text; runs nested in it do not.")
+
 (defun clime-run (app argv)
   "Run APP with ARGV, returning an exit code.
 Exit codes: 0 = success/help/version, 1 = runtime error, 2 = usage error.
@@ -610,12 +738,23 @@ Does NOT call `kill-emacs'; the caller decides what to do with the code.
 
 Output format detection: checks `clime-app-output-formats' for a matching
 flag in ARGV.  When matched, `clime-out--active-format' is bound to
-the format and drives all output behavior through the format struct."
+the format and drives all output behavior through the format struct.
+
+Ordering: the started lifecycle event fires first, outside APP's `:around'
+wrapper.  Inside it, the handler's output is written and flushed, then the
+terminal lifecycle and invocation events fire carrying the final exit code,
+then the wrapper's unwind forms run, and only then does `clime-run' return.
+A success-only override from `clime-run-set-exit-code' is part of that final
+code, so the terminal event and the return value always agree."
   ;; Reset stdin cache so each invocation reads fresh
   (setq clime--stdin-content nil)
   ;; Pre-parse output format before full parse so even parse errors emit correctly
-  (let ((abort-finalizer nil)
-        (clime-run--lifecycle-terminal-delivered nil))
+  (let ((argv-text clime-run--batch-entry)
+        ;; Claimed here, so any `clime-run' nested inside is a direct run.
+        (clime-run--batch-entry nil)
+        (abort-finalizer nil)
+        (clime-run--lifecycle-terminal-delivered nil)
+        (clime-run--exit-code-override nil))
     (unwind-protect
         (let* ((start-time (float-time))
                (clime-run--invocation-id (clime-run--current-invocation-id))
@@ -628,72 +767,79 @@ the format and drives all output behavior through the format struct."
                  :app app :invocation-id clime-run--invocation-id
                  :surface 'cli :argv argv
                  :format active-fmt :start-time start-time))
-         (result
-          (condition-case err
-              (clime-dotenv-with-app-env app
-                (let* ((setup (clime-app-setup app))
-                       (config-factory (clime-app-config app))
-                       (two-pass (or setup config-factory))
-                       (result (clime-parse app argv (and two-pass t))))
-                  ;; When setup or config exists: run between passes, then finalize
-                  (when two-pass
-                    (when setup
-                      (funcall setup app result))
-                    (when config-factory
-                      (let ((provider (funcall config-factory app result)))
-                        (when provider
-                          (setf (clime-parse-result-config-provider result) provider))))
-                    (clime-parse-finalize result))
-                  (let* ((node (clime-parse-result-node result))
-                         (handler (clime-node-handler node))
-                         (ctx (clime--build-context app result)))
-                    (let ((dep (clime-node-deprecated node)))
-                      (when dep
-                        (message "Warning: %s is deprecated%s"
-                                 (clime-node-name node)
-                                 (if (stringp dep) (format ". %s" dep) ""))))
-                    (setf (clime-invocation-event-context event) ctx
-                          (clime-invocation-event-command event) (clime-context-command ctx)
-                          (clime-invocation-event-path event) (clime-context-path ctx)
-                          (clime-invocation-event-display-path event) (clime-parse-result-display-path result)
-                          (clime-invocation-event-params event) (clime-context-params ctx)
-                          (clime-invocation-event-provided-params event)
-                          (clime-run--provided-params
-                           (clime-parse-result-values result)))
-                    (if handler
-                        (clime-run--execute handler ctx event)
-                      (let ((empty (clime-make-dispatch-response :outcome 'no-handler)))
-                        (when (clime-out--default-buffered-p clime-out--active-format)
-                          (let (clime-out--items clime-out--errors)
-                            (clime-out--flush nil nil empty)))
-                        empty)))))
-            (clime-help-requested
-             (setf (clime-invocation-event-path event) (plist-get (cdr err) :path))
-             (clime-run--render-help-result (cdr err)))
-            (clime-usage-error
-             (let ((failed (clime-run--render-boundary-error
-                            (clime-run--condition-result err)
-                            (clime-output-format-error-handler clime-out--active-format))))
-               (when-let ((err-path (plist-get (cddr err) :path)))
-                 (let ((hint (format "Try '%s --help' for more information."
-                                     (string-join err-path " "))))
-                   (if (clime-out--default-buffered-p clime-out--active-format)
-                       (message "%s" hint)
-                     (funcall (clime-output-format-error-handler clime-out--active-format) hint))))
-               (setf (clime-invocation-event-path event) (plist-get (cddr err) :path))
-               failed))
-            (error
-             ;; In debug mode, re-signal so a backtrace prints; the unified
-             ;; hook cannot receive a finalized event on this path.
-             (if debug-on-error
-                 (signal (car err) (cdr err))
-               (let ((failed (clime-run--condition-result err)))
-                 (clime-run--render-boundary-error
-                  failed (clime-output-format-error-handler clime-out--active-format))))))))
-          (clime-run--annotate-event event result)
-          (setf (clime-invocation-event-duration event) (- (float-time) start-time))
-          (clime-run--complete-invocation app event)
-          (clime-result-exit-code result))
+         (exit-code
+          (clime-run--call-around
+           app
+           (lambda ()
+             (let* ((result
+                (condition-case err
+                    (clime-dotenv-with-app-env app
+                      (let* ((setup (clime-app-setup app))
+                             (config-factory (clime-app-config app))
+                             (two-pass (or setup config-factory))
+                             (result (clime-parse app argv (and two-pass t) argv-text)))
+                        ;; When setup or config exists: run between passes, then finalize
+                        (when two-pass
+                          (when setup
+                            (funcall setup app result))
+                          (when config-factory
+                            (let ((provider (funcall config-factory app result)))
+                              (when provider
+                                (setf (clime-parse-result-config-provider result) provider))))
+                          (clime-parse-finalize result))
+                        (let* ((node (clime-parse-result-node result))
+                               (handler (clime-node-handler node))
+                               (ctx (clime--build-context app result)))
+                          (let ((dep (clime-node-deprecated node)))
+                            (when dep
+                              (message "Warning: %s is deprecated%s"
+                                       (clime-node-name node)
+                                       (if (stringp dep) (format ". %s" dep) ""))))
+                          (setf (clime-invocation-event-context event) ctx
+                                (clime-invocation-event-command event) (clime-context-command ctx)
+                                (clime-invocation-event-path event) (clime-context-path ctx)
+                                (clime-invocation-event-display-path event) (clime-parse-result-display-path result)
+                                (clime-invocation-event-params event) (clime-context-params ctx)
+                                (clime-invocation-event-provided-params event)
+                                (clime-run--provided-params
+                                 (clime-parse-result-values result)))
+                          (if handler
+                              (clime-run--execute handler ctx event)
+                            (let ((empty (clime-make-dispatch-response :outcome 'no-handler)))
+                              (when (clime-out--default-buffered-p clime-out--active-format)
+                                (let (clime-out--items clime-out--errors)
+                                  (clime-out--flush nil nil empty)))
+                              empty)))))
+                  (clime-help-requested
+                   (setf (clime-invocation-event-path event) (plist-get (cdr err) :path))
+                   (clime-run--render-help-result (cdr err)))
+                  (clime-usage-error
+                   (let ((failed (clime-run--render-boundary-error
+                                  (clime-run--condition-result err)
+                                  (clime-output-format-error-handler clime-out--active-format))))
+                     (when-let ((err-path (plist-get (cddr err) :path)))
+                       (let ((hint (format "Try '%s --help' for more information."
+                                           (string-join err-path " "))))
+                         (if (clime-out--default-buffered-p clime-out--active-format)
+                             (message "%s" hint)
+                           (funcall (clime-output-format-error-handler clime-out--active-format) hint))))
+                     (setf (clime-invocation-event-path event) (plist-get (cddr err) :path))
+                     failed))
+                  (error
+                   ;; In debug mode, re-signal so a backtrace prints; the unified
+                   ;; hook cannot receive a finalized event on this path.
+                   (if debug-on-error
+                       (signal (car err) (cdr err))
+                     (let ((failed (clime-run--condition-result err)))
+                       (clime-run--render-boundary-error
+                        failed (clime-output-format-error-handler clime-out--active-format)))))))
+                    (code (clime-run--final-exit-code result)))
+               (clime-run--annotate-event event result)
+               (setf (clime-invocation-event-exit-code event) code
+                     (clime-invocation-event-duration event) (- (float-time) start-time))
+               (clime-run--complete-invocation app event)
+               code)))))
+          exit-code)
       (when clime-run--lifecycle-terminal-delivered
         (clime-run--unregister-abort-finalizer abort-finalizer)))))
 
@@ -735,7 +881,8 @@ No-op when called from an interactive Emacs session."
         (setq args (cdr args)))
       ;; Prevent Emacs from processing these args itself
       (setq command-line-args-left nil)
-      (kill-emacs (clime-run app args)))))
+      (kill-emacs (let ((clime-run--batch-entry t))
+                    (clime-run app args))))))
 
 ;;; ─── Emacsclient Dispatch ─────────────────────────────────────────────
 

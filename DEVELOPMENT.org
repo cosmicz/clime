@@ -1,0 +1,134 @@
+#+title: Clime Development Guide
+
+This guide is for contributors working on Clime's internals.
+[[file:README.org][README.org]] is the user documentation, including parsing
+rules, surfaces and installation. [[file:CONTRIBUTING.org][CONTRIBUTING.org]]
+covers test commands, code style and commit messages.
+
+* Modules
+
+- Command model: =clime-core.el=, =clime-param-type.el=, =clime-settings.el=.
+- Definition DSL: =clime-dsl.el=.
+- Parsing and value sources: =clime-parse.el=, =clime-config.el=, =clime-dotenv.el=.
+- Running and output: =clime-run.el=, =clime-dispatch.el=, =clime-output.el=,
+  =clime-help.el=, =clime-contract.el=.
+- Surfaces: the CLI (=clime-run-batch= in =clime-run.el=), =clime-invoke.el=
+  (interactive menu), =clime-serve.el= (HTTP), =clime-pipe.el= and
+  =clime-spool.el= (local RPC), =clime-mcp.el= (MCP tools engine),
+  =clime-skill.el= (Agent Skill export).
+- Shared codec and telemetry: =clime-data.el= (bounded inert data codec),
+  =clime-telemetry.el=.
+- Tooling: =clime-make.el=, =clime-make-main.el=, =clime-install-manifest.el=.
+
+=clime.el= is the package entry point. =clime-serve.el= loads the web-server
+library from the =lib/web-server= Git submodule.
+
+* The values map
+
+Parsing, finalization and the interactive menu share one data structure: the
+values map, an alist of =(NAME :value V :source S)= entries, defined in
+=clime-core.el=. It is the single source of truth for parameter values.
+Parameter structs (=clime-param=: name, help, required, default, key) carry no
+value or source slots.
+
+| Function                 | Purpose                                            |
+|--------------------------+----------------------------------------------------|
+| =clime-values-get=       | Return the entry plist for NAME, or nil            |
+| =clime-values-value=     | Return the value for NAME                          |
+| =clime-values-source=    | Return the source symbol for NAME                  |
+| =clime-values-error=     | Return the error string for NAME, or nil           |
+| =clime-values-set=       | Set NAME unconditionally                           |
+| =clime-values-set-error= | Record an error on an entry, keeping its value     |
+| =clime-values-errors=    | Return every =(NAME . ERROR)= pair                 |
+| =clime-values-merge=     | Set NAME only if the new source ranks higher       |
+| =clime-values-plist=     | Derive the flat =(NAME VALUE ...)= plist           |
+
+Sources rank, highest first, as in =clime--source-precedence=: =user=, =app=
+(alias =:vals=), =env=, =config=, =default=, =conform=. =clime-values-merge=
+overwrites an entry only when the new source ranks strictly higher. Handlers
+receive the flat plist from =clime-values-plist=.
+
+* Parse pipeline
+
+** Pass 1: argv (=clime-parse=)
+
+=clime--prepare-tree= sets parent references, resolves aliases and returns a
+deep copy, so nothing a parse writes leaks into the app or into the next
+invocation. Setting parent references also runs
+=clime-check-ancestor-collisions=, so an option flag that collides with an
+ancestor's flag is an error when the tree is prepared; siblings may share
+flags.
+
+Options are consumed through =clime--try-consume-option= and
+=clime--consume-option=; positionals go through =clime--transform-value=. Both
+write =user= entries. Each value runs =:type=, then static =:choices=, then
+=:coerce=; function-valued =:choices= wait for pass 2. =--= ends option
+parsing, and a lone =-= given as a value reads that value from stdin.
+
+The result is a =clime-parse-result= holding the node, path, display path,
+values map, derived params and the copied tree.
+
+** Between passes
+
+When the app has a =:setup= hook or a =:config= factory, the runner
+(=clime-run.el=) stops after pass 1, calls the setup hook, builds the config
+provider from the factory, stores it on the parse result, and only then
+finalizes. The provider lives on the parse result rather than on the app, so no
+state leaks between calls. The runner parses inside
+=clime-dotenv-with-app-env=.
+
+** Pass 2: finalization (=clime-parse-finalize=)
+
+In order:
+
+1. Merge alias value entries as source =app=.
+2. Validate function-valued =:choices=.
+3. Apply environment variables (source =env=) to params still unset. Env
+   strings go through the same =:type=, =:choices= and =:coerce= chain as
+   argv.
+4. Apply config values (source =config=) to params not set by user, app or
+   env.
+5. Run param conformers, then node conformers. Their failures accumulate as
+   =:error= entries instead of signaling.
+6. Signal one =clime-usage-error= if any entry carries an error.
+7. Check =:requires= constraints.
+8. Apply defaults (source =default=).
+9. Check required params.
+10. Derive the params plist.
+
+* Interactive menu (=clime-invoke=)
+
+=clime-invoke= prepares its own copy of the tree and seeds the values map from
+every node's value entries plus the caller's params
+(=clime-invoke--seed-values=), held in =clime-invoke--values= for the session.
+The read-key loop (=clime-invoke--loop=) renders from that map, writes through
+=clime-invoke--set-param= and =clime-invoke--clear-param=, validates with
+=clime-invoke--validate-all=, and runs the command through
+=clime-invoke--run-handler=, which builds a parse result and calls the same
+=clime-parse-finalize= as the CLI.
+
+* Design decisions
+
+- Environment variables are opt-in per option. =:env STRING= names a suffix,
+  prefixed by the app's =:env-prefix= when one is set; =:env t= derives the
+  name from the option; an option without =:env= reads no environment
+  variable.
+- Conformer errors accumulate, so one run reports every problem.
+- The HTTP surface prepares the tree once at startup (pass 1 plus setup and
+  config) and deep-copies it for each request. Requests are routed by walking
+  the command tree (=clime-group-find-child= in =clime-dispatch.el=).
+- HTTP handlers run inside web-server's process filter, where quitting is
+  inhibited, so an inline handler must not block on a wait that refuses under
+  =inhibit-quit= (Futur's =futur-blocking-wait-to-get-result= does). A route
+  whose HTTP policy sets =:dispatch top-level= with a =:bound= is only
+  admitted in the filter (auth, URL, policy, an 8-entry cap) and then queued
+  with a deadline frozen at admission; the application's top level runs it
+  through =clime-serve-loop= or =clime-serve-run-pending=, one at a time.
+  There such a wait is lawful, and it keeps running other connections'
+  filters, so inline routes stay answerable. Queued expiry, disconnect and
+  stop end through =clime-serve--terminate-queued= alone; a running handler is
+  never preempted and bounds itself with =clime-serve-request-deadline=.
+  Clime has no Futur dependency.
+- The public =main= branch receives one squash commit per release, tagged
+  =vX.Y.Z=. Changes collect under =## Unreleased= in =CHANGELOG.md= between
+  releases.

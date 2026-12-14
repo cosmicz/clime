@@ -149,26 +149,46 @@
                           "error" "x") missing)))))
 
 (ert-deftest clime-test-envelope/details-byte-boundary ()
-  "4096 encoded bytes survive; 4097 are replaced whole with an honest marker."
-  (dolist (size '(4096 4097))
+  "Complete details survive both sides of the former byte limit."
+  (dolist (size '(4096 4097 16384))
     (let* ((details (make-string (- size 2) ?a))
            (actual (gethash "details" (clime-test-envelope--details details))))
       (should (= size (string-bytes (encode-coding-string (json-encode details) 'utf-8))))
-      (if (= size 4096)
-          (should (equal details actual))
-        (should (hash-table-p actual))
-        (should (eq t (gethash "truncated" actual)))
-        (should (= size (gethash "encoded-bytes" actual)))))))
+      (should (equal details actual)))))
 
 (ert-deftest clime-test-envelope/details-multibyte ()
-  "The bound counts UTF-8 bytes, not Lisp characters."
+  "Multibyte details survive whole beyond the former UTF-8 byte limit."
   (let* ((details (make-string 3000 ?λ))
          (size (string-bytes (encode-coding-string (json-encode details) 'utf-8)))
          (actual (gethash "details" (clime-test-envelope--details details))))
     (should (< (length details) 4096))
     (should (> size 4096))
-    (should (hash-table-p actual))
-    (should (= size (gethash "encoded-bytes" actual)))))
+    (should (equal details actual))))
+
+(ert-deftest clime-test-envelope/large-typed-report-through-run ()
+  "A real typed failure retains its nested report and recovery identity."
+  (let* ((details `(("id" . "embd-recover")
+                    ("report" . (("findings" . [(("message" . ,(make-string 6000 ?λ)))])
+                                 ("remaining_steps" . ["publish" "resume"])))))
+         (expected (json-parse-string (json-encode details)
+                                      :null-object :null :false-object :json-false))
+         (app (clime-make-app
+               :name "details-fixture" :json-mode t
+               :handler (lambda (_ctx)
+                          (signal 'clime-rejected
+                                  (list "Recover using receipt" :reason 'recover
+                                        :details details)))))
+         status
+         (output (with-output-to-string
+                   (let ((debug-on-error nil))
+                     (setq status (clime-run app '("--json"))))))
+         (error (clime-test-envelope--failure output "recover" "Recover using receipt"))
+         (actual (gethash "details" error)))
+    (should (= 1 status))
+    (should (> (string-bytes (encode-coding-string (json-encode details) 'utf-8)) 4096))
+    (clime-test-envelope--same-data expected actual)
+    (should (equal "embd-recover" (gethash "id" actual)))
+    (should-not (gethash "truncated" actual))))
 
 (ert-deftest clime-test-envelope/unencodable-details ()
   "Unencodable plain data cannot mask the primary error."

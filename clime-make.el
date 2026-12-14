@@ -29,6 +29,7 @@
 ;;; Code:
 
 (require 'clime)
+(require 'clime-batch-hygiene)
 (declare-function clime-serve "clime-serve" (app &rest args))
 (declare-function clime-skill-export "clime-skill" (app &rest keys))
 
@@ -47,7 +48,7 @@ Signals `clime-usage-error' on the first invalid entry."
               (list (format "invalid --env value %S (expected NAME=VALUE with safe characters)" e))))))
 
 
-(defconst clime-make--shebang-version "3"
+(defconst clime-make--shebang-version "5"
   "Shebang format version, independent of `clime-version'.
 Bumped when the polyglot launcher structure changes.")
 
@@ -128,6 +129,45 @@ combined list (may be nil)."
   (append (when no-jit (list clime-make--no-jit-eval))
           eval-forms))
 
+(defun clime-make--batch-hygiene-form (spec-text)
+  "Return the launcher form that activates `clime-batch-hygiene'.
+SPEC-TEXT is the raw `--batch-hygiene-spec' value, or nil for no service
+declaration.  It must read as exactly one valid spec on a single line;
+otherwise signal a `clime-usage-error' that names the option.  The form is
+emitted after the launcher's -L paths, so its `require' resolves through
+the same Clime load path (or bundle preload) the app itself uses."
+  (if (null spec-text)
+      "(progn (require 'clime-batch-hygiene) (clime-batch-hygiene))"
+    (let* ((parsed (and (not (string-match-p "[\n\r]" spec-text))
+                        (condition-case nil
+                            (let ((read (read-from-string spec-text)))
+                              (and (string-blank-p (substring spec-text (cdr read)))
+                                   (list (car read))))
+                          (error nil))))
+           (reason (if parsed
+                       (clime-batch-hygiene-spec-error (car parsed))
+                     "not exactly one readable single-line form")))
+      (when reason
+        (signal 'clime-usage-error
+                (list (format "invalid --batch-hygiene-spec %S: %s" spec-text reason))))
+      (format "(progn (require 'clime-batch-hygiene) (clime-batch-hygiene '%S))"
+              (car parsed)))))
+
+(defun clime-make--batch-hygiene-evals (standalone batch-hygiene spec-text)
+  "Validate the `--batch-hygiene' flags and return the post-path eval list.
+STANDALONE, BATCH-HYGIENE and SPEC-TEXT are the parsed option values.  Every
+caller runs this before touching any file, so a refusal writes nothing.  A
+standalone app carries Clime inside its own not-yet-loaded file, so nothing
+can provide the helper before the app-load eval: that combination is a
+usage error."
+  (when (and standalone batch-hygiene)
+    (signal 'clime-usage-error
+            (list (concat "--batch-hygiene cannot be combined with --standalone: "
+                          "the helper is not loadable before the app; use "
+                          "INSTALL_PRE_EVAL or a non-standalone launcher"))))
+  (when batch-hygiene
+    (list (clime-make--batch-hygiene-form spec-text))))
+
 (defun clime-make--launcher-duration (value)
   "Return VALUE as positive decimal seconds for a baked launcher policy.
 VALUE may be a number or a decimal string.  Signal `clime-usage-error'
@@ -195,13 +235,17 @@ must continue seeing exactly one Emacs command and its original metadata."
      "printf '%s\\n' 'clime launcher: --timeout requires GNU coreutils gtimeout or timeout on PATH (see --help)' >&2; exit 125; fi; "
      "fi; ")))
 
-(defun clime-make--make-shebang (env-vars load-paths resolve &optional pre-evals default-policy)
+(defun clime-make--make-shebang (env-vars load-paths resolve &optional pre-evals default-policy
+                                           post-path-evals)
   "Build a two-line polyglot shebang string.
 ENV-VARS is a list of \"NAME=VALUE\" strings.
 LOAD-PATHS is a string of formatted -L flags (may be empty).
 PRE-EVALS is a list of raw elisp form strings injected as `--eval'
 tokens immediately after `-Q' and before the load paths / lexical-load
 loop, so they run before the app's first source load.
+POST-PATH-EVALS is a list of raw elisp form strings injected after the load
+paths and before the lexical-load loop: forms that `require' Clime
+libraries, such as the `--batch-hygiene' activation, belong here.
 DEFAULT-POLICY is an optional (:timeout SECONDS :kill-after SECONDS) plist
 for the shared enforcer; nil leaves the launcher unbounded unless the
 caller supplies leading --timeout SECONDS or --timeout=SECONDS.
@@ -212,6 +256,14 @@ load paths should use \"$D\" (resolved dirname) instead of
 Always includes CLIME_ARGV0=\"$0\" so usage output shows the
 executable name rather than the DSL symbol.
 Embeds a clime-sh!:vN tag for detection and update support.
+
+The shell part ignores SIGPIPE before the variable assignments that
+prefix `exec': assignments prefixed to `trap', a special builtin, do
+not reach a later `exec' in every shell (dash drops them).  Batch Emacs
+keeps a SIGPIPE it inherits as ignored, so a write to a closed socket
+or pipe becomes a Lisp error instead of killing the process (a server
+must outlive a client that disconnects mid-reply).  Emacs restores the
+default disposition in the processes it starts.
 
 Uses --eval with a read/eval loop instead of -l to force
 `lexical-binding' to t.  The standard polyglot (\":\" on line 2)
@@ -242,14 +294,20 @@ the lexical flag."
            " --eval \"(setq clime-run--launcher-timeout t)\""
            (mapconcat (lambda (form)
                         (format " --eval \"%s\"" (clime-make--shell-dquote form)))
-                      pre-evals ""))))
-    (format "#!/bin/sh\n\":\"; %s%s%sexec ${_clime_timeout_tool:+\"$_clime_timeout_tool\" --verbose \"--kill-after=$_clime_timeout_grace\" \"$_clime_timeout_bound\"} emacs --batch -Q%s%s %s -- \"$@\" # clime-sh!:v%s -*- mode: emacs-lisp; lexical-binding: t; -*-\n"
+                      pre-evals "")))
+         (post-path-form
+          (mapconcat (lambda (form)
+                       (format " --eval \"%s\"" (clime-make--shell-dquote form)))
+                     post-path-evals "")))
+    (format "#!/bin/sh\n\":\"; %s%strap '' PIPE; %sexec ${_clime_timeout_tool:+\"$_clime_timeout_tool\" --verbose \"--kill-after=$_clime_timeout_grace\" \"$_clime_timeout_bound\"} emacs --batch -Q%s%s%s %s -- \"$@\" # clime-sh!:v%s -*- mode: emacs-lisp; lexical-binding: t; -*-\n"
             (clime-make--timeout-shell default-policy) resolve-prefix env-prefix
-            pre-eval-form load-paths eval-form clime-make--shebang-version)))
+            pre-eval-form load-paths post-path-form eval-form clime-make--shebang-version)))
 
-(defun clime-make--write-shebang (target env-vars load-paths force &optional resolve pre-evals default-policy)
+(defun clime-make--write-shebang (target env-vars load-paths force &optional resolve pre-evals default-policy
+                                            post-path-evals)
   "Write a shebang to TARGET file, handling existing headers.
-ENV-VARS, LOAD-PATHS, RESOLVE, PRE-EVALS, and DEFAULT-POLICY are passed to
+ENV-VARS, LOAD-PATHS, RESOLVE, PRE-EVALS, DEFAULT-POLICY and POST-PATH-EVALS
+are passed to
 `clime-make--make-shebang'.
 If TARGET has a clime-tagged shebang with a newer format version,
 signal an error (use FORCE to override).
@@ -258,7 +316,8 @@ replace it (return \"updated\").
 If TARGET has a non-clime shebang and FORCE is non-nil, replace it.
 If TARGET has a non-clime shebang and FORCE is nil, signal an error.
 If TARGET has no shebang, prepend one (return \"done\")."
-  (let ((shebang (clime-make--make-shebang env-vars load-paths resolve pre-evals default-policy))
+  (let ((shebang (clime-make--make-shebang env-vars load-paths resolve pre-evals default-policy
+                                           post-path-evals))
         (action nil))
     (with-temp-buffer
       (insert-file-contents target)
@@ -580,8 +639,11 @@ When --client is set, generate an emacsclient wrapper instead.
 CTX is the clime context."
   (clime-let ctx (file output (extras extra-load-path)
                        (rels rel-load-path) self-dir standalone force env
-                       client (eval-forms eval) no-jit)
-    (let* ((clime-src (clime-make--resolve-clime-source standalone))
+                       client (eval-forms eval) no-jit batch-hygiene
+                       (hygiene-spec batch-hygiene-spec))
+    (let* ((post-path-evals
+            (clime-make--batch-hygiene-evals standalone batch-hygiene hygiene-spec))
+           (clime-src (clime-make--resolve-clime-source standalone))
            ;; Directory form for the emacsclient wrapper (unchanged behavior):
            ;; a `load' bundle has no require-able dir, so pass its containing
            ;; directory as before.
@@ -627,7 +689,8 @@ CTX is the clime context."
                        (make-directory dir t)))
                    (copy-file source target t))
                  (let ((action (clime-make--write-shebang target env load-paths force
-                                                          resolve pre-evals)))
+                                                          resolve pre-evals nil
+                                                          post-path-evals)))
                    (format "%s: %s is now executable" action target))))))
         (when (and output (not (string= source target)))
           (setq result (format "%s\n  output: %s" result target)))
@@ -744,7 +807,10 @@ CTX is the clime context."
 (defun clime-make--quickstart-handler (ctx)
   "Handle the `quickstart' command: scaffold + init with auto CLIME_MAIN_APP.
 CTX is the clime context."
-  (clime-let ctx (file output env)
+  (clime-let ctx (file output env standalone batch-hygiene
+                       (hygiene-spec batch-hygiene-spec))
+    ;; Refuse bad --batch-hygiene flags before the copy or scaffold below.
+    (clime-make--batch-hygiene-evals standalone batch-hygiene hygiene-spec)
     (let* ((source file)
            (target (or output source))
            (app-sym (clime-make--detect-app source)))
@@ -895,6 +961,13 @@ CTX is the clime context."
 (clime-defopt make-no-jit
   :bool :help "Disable native-comp JIT in the launcher (native-comp-jit-compilation nil)")
 
+(clime-defopt make-batch-hygiene
+  :bool :help "Apply the shared short-lived batch policy before the app loads")
+
+(clime-defopt make-batch-hygiene-spec
+  :requires '(batch-hygiene)
+  :help "Service declaration for --batch-hygiene, e.g. (:services ((\"serve\" \"start\")))")
+
 ;;; ─── App Definition ─────────────────────────────────────────────────────
 
 (clime-app clime-make
@@ -919,6 +992,8 @@ CTX is the clime context."
     (clime-opt output ("--output" "-o") :from make-output)
     (clime-opt eval ("--eval") :from make-eval)
     (clime-opt no-jit ("--no-jit") :from make-no-jit)
+    (clime-opt batch-hygiene ("--batch-hygiene") :from make-batch-hygiene)
+    (clime-opt batch-hygiene-spec ("--batch-hygiene-spec") :from make-batch-hygiene-spec)
 
     (clime-opt client ("--client")
       :bool :requires '(output)
@@ -975,6 +1050,8 @@ CTX is the clime context."
     (clime-opt output ("--output" "-o") :from make-output)
     (clime-opt eval ("--eval") :from make-eval)
     (clime-opt no-jit ("--no-jit") :from make-no-jit)
+    (clime-opt batch-hygiene ("--batch-hygiene") :from make-batch-hygiene)
+    (clime-opt batch-hygiene-spec ("--batch-hygiene-spec") :from make-batch-hygiene-spec)
 
     (clime-handler (ctx) (clime-make--quickstart-handler ctx)))
 

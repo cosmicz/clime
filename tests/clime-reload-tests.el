@@ -15,6 +15,7 @@
 (require 'ert)
 (require 'clime)
 (require 'clime-skill)
+(require 'clime-install-manifest)
 (require 'clime-test-helpers)
 
 (defconst clime-test-reload--root
@@ -49,6 +50,42 @@
           (should-not (eq (symbol-function 'clime-skill-manifest) sentinel)))
       (when (eq (symbol-function 'clime-skill-manifest) sentinel)
         (fset 'clime-skill-manifest original)))))
+
+(ert-deftest clime-test-reload/reloads-loaded-install-manifest ()
+  "A loaded `clime-install-manifest' is reloaded by `clime-reload'."
+  (let* ((original (symbol-function 'clime-install-manifest-valid-path-p))
+         (sentinel (lambda (&rest _) 'stale)))
+    (unwind-protect
+        (progn
+          (fset 'clime-install-manifest-valid-path-p sentinel)
+          (let ((inhibit-message t))
+            (clime-reload))
+          (should-not (eq (symbol-function 'clime-install-manifest-valid-path-p)
+                          sentinel)))
+      (when (eq (symbol-function 'clime-install-manifest-valid-path-p) sentinel)
+        (fset 'clime-install-manifest-valid-path-p original)))))
+
+(ert-deftest clime-test-reload/leaves-unloaded-install-manifest-unloaded ()
+  "`clime-reload' does not load `clime-install-manifest' when it is absent.
+Consumers load the manifest reader from an owned runtime by its own feature,
+so reloading clime must not pull it in eagerly."
+  (let ((real-featurep (symbol-function 'featurep))
+        (loaded nil))
+    (cl-letf (((symbol-function 'featurep)
+               (lambda (feature &optional subfeature)
+                 (and (not (eq feature 'clime-install-manifest))
+                      (funcall real-featurep feature subfeature)))))
+      (let ((record (lambda (file &rest _) (push file loaded))))
+        (advice-add 'load :before record)
+        (unwind-protect
+            (let ((inhibit-message t))
+              (clime-reload))
+          (advice-remove 'load record))))
+    (should loaded)
+    (should-not (cl-find-if (lambda (file)
+                              (string-prefix-p "clime-install-manifest."
+                                               (file-name-nondirectory file)))
+                            loaded))))
 
 (provide 'clime-reload-tests)
 

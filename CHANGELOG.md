@@ -2,6 +2,189 @@
 
 ## Unreleased
 
+## 0.10.0 — 2026-12-11
+
+This release adds top-level HTTP dispatch for handlers that block, an
+opt-in host journal of invocation records, `:around` wrappers and
+success exit codes, a shared batch policy, and verified installed
+resources.  A standalone server now outlives a client that disconnects
+mid-reply.  Every seeding adapter now admits only declared input names,
+HTTP reads a JSON body as UTF-8, and the batch launcher hands handlers
+UTF-8 text under any locale.  Emacs 29.1 remains the minimum.  Clime
+0.10.0 is the last release that supports Emacs 29; 0.11.0 will require
+Emacs 30.1 or later.
+
+### Breaking changes
+
+- **HTTP rejects undeclared and ineligible input names.** A query, form or
+  JSON parameter name gets HTTP 400 after route and HTTP policy checks unless
+  it is declared for the resolved command and eligible on the request
+  surface; a CLI-only inline option that was accepted before is now
+  rejected. Names are resolved without interning request input.
+- **Query and form credentials must be configured.** Existing query/form
+  AUTH credentials need the server configuration
+  `:consumed-params '("token")`, or a move to real credential headers
+  (recommended: Authorization or X-Token). Configured exact names are
+  reserved on that server's query/form surface and removed before command
+  inputs, even on commands declaring those names. Consumption leaves JSON
+  members, nested data, path arguments and real headers alone, and it does
+  not exempt source policy: a consumed query on a JSON-body-only route
+  still gets 400.
+- **Pipe and spool reject undeclared top-level input names** with status
+  400, as HTTP does. All seeding adapters use one admission boundary after
+  route and adapter policy checks, before values are seeded. Names resolve
+  exactly against the nearest eligible declaration, including prepared
+  aliases and inline owners. The error reason is `unknown-parameter`, with a
+  constant message.
+- **A JSON request body must be valid UTF-8.** HTTP serve decodes the body
+  as UTF-8 before parsing it, so a literal non-ASCII string such as
+  `"café"` reaches the handler as the same text as its escaped form
+  `"caf\u00e9"`; before, the literal arrived as raw octets. A body that is
+  not valid UTF-8 is now a malformed JSON body. The request's raw body and
+  its byte count are unchanged.
+- **Launcher text values must be valid UTF-8.** A launcher run under
+  `LC_ALL=C` now hands handlers the same text as under a UTF-8 locale:
+  `clime-run-batch` decodes non-ASCII parameter values of text types as
+  strict UTF-8. Before, such a value arrived as raw bytes, so `"café"` was
+  5 bytes and character functions corrupted it. A value that is not valid
+  UTF-8 (including overlong forms, surrogates and code points above
+  U+10FFFF) is now a usage error, exit 2. `file`, `directory` and `path`
+  values and custom types with `:argv-encoding 'opaque` keep their exact
+  bytes; each `choice` branch applies its own rule. Command and flag
+  names, stdin, environment, config, defaults and direct `clime-run` calls
+  are unchanged, and the invocation event keeps the original argv.
+- **Install declarations are literal paths.** Every `MODULES` and
+  `RESOURCES` entry must be a relative path of printable ASCII without
+  whitespace or `*`, `?`, `[`, `]`, and without empty, `.` or `..`
+  components; anything else is refused with `reason=invalid-path` before
+  staging. A glob in `MODULES`, `LIB_DIRS`, `RESOURCES` or `INSTALL_SMOKE`
+  stays a literal name instead of being expanded by the shell. A declared
+  source reached through a symlink, or one that is not a regular file, is
+  refused with `reason=unsafe-path`.
+
+#### Migrating
+
+- To accept extensible data over HTTP, pipe or spool, declare a payload
+  parameter and put dynamic keys inside its value.
+- Replace query/form credential parameters with an Authorization or
+  X-Token header, or name them in `:consumed-params`.
+- Expand install globs in Make, for example with `$(wildcard ...)`, which
+  still runs before the installer.
+
+### Added
+
+- **Top-level HTTP dispatch**: a route can run from the top level instead
+  of the network filter. Set `:dispatch top-level` and a `:bound` in seconds
+  in its HTTP adapter policy; a group's `:dispatch` applies to its commands
+  unless they override it, and the effective `:bound` is the smallest one
+  set along the path. Such a request is checked inline (auth, URL, HTTP
+  policy, at most 8 queued) and then waits in a queue; call
+  `clime-serve-loop` (or `clime-serve-run-pending`) from the top level to
+  run it. Its handler may block, for example on a Futur, while other routes
+  keep being answered. A queued request past its deadline gets 504, a full
+  queue gets 503, and a client that closes first is recorded as 499.
+  Handlers read their deadline with `clime-serve-request-deadline` and
+  `clime-serve-request-remaining`, and `clime-serve-request-on-close`
+  registers a callback for an early close. Routes without the key run
+  inline exactly as before.
+- **Host invocation journal**: a host can collect the full invocation
+  record of every Clime app by creating the owner-private directory
+  `${XDG_STATE_HOME:-~/.local/state}/clime/invocations`. Each finalized
+  invocation then appends one unredacted record to `events.jsonl` there,
+  after the app's own `:on-invocation` hooks; a hook can withhold its event
+  with `inhibit-host-log`. Without the directory nothing changes. An unsafe
+  destination (symlink, wrong type or owner, not private) is refused with
+  one stderr line and never repaired; output and exit status are
+  unaffected.
+- **`:around` and success exit codes**: apps can declare `:around`, a
+  wrapper of one thunk around a CLI run's parse, dispatch and terminal
+  events, and handlers can call `clime-run-set-exit-code` for a
+  success-only exit status. The terminal lifecycle event carries the final
+  code, after handler output and before `clime-run` returns.
+- **Shared batch hygiene**: `clime-make init --batch-hygiene` (and
+  `INSTALL_PRE_EVAL` with `clime-batch-hygiene`) applies one short-lived
+  batch policy before the app loads: TERM uses the signal's default action,
+  Org element cache persistence is off, and only `org-persist-write-all`
+  and `org-persist-gc` leave `kill-emacs-hook` (Org's own temp-dir cleanup
+  stays). Services declared with `--batch-hygiene-spec` keep Emacs's
+  defaults from startup. `--batch-hygiene` with `--standalone` is a usage
+  error.
+- **`INSTALL_PRE_EVAL`**: an application declares one optional Emacs Lisp
+  form, before `include lib/clime/mk/install.mk`, that runs once in the
+  destination compiler before any declared file is compiled and once per
+  run of the installed launcher before the application feature is
+  required. Anything but exactly one form on one line is refused with
+  `reason=invalid-pre-eval` before a directory is created.
+- **Verified installed resources**: the installer writes a
+  `clime-install-v2` manifest with a content digest for every installed
+  file, a resource digest for every declared resource, the source revision,
+  tree and dependency owners, and the observed compiler. After smoke it
+  re-verifies the declared resources and the full inventory; a failure
+  keeps the previously published runtime, manifest and launcher.
+  `clime-install-resource-read` from the new `clime-install-manifest`
+  module returns a declared resource only after checking it against that
+  inventory.
+- **Response contracts in Agent Skill exports**: exports describe the
+  default buffered `ok/data/error` contract only when the selected format
+  uses it. A custom finalizer, error handler or streaming format can declare
+  `:response-contract`, a static plist of `:summary`, `:success-example` and
+  `:failure-example` strings, to document its own contract; this changes
+  documentation, not output.
+
+### Changed
+
+- **Typed error details are kept whole.** The default envelope preserves
+  complete JSON-encodable typed error details; 0.9.0 replaced details over
+  4096 encoded UTF-8 bytes with a bounded marker, which could discard
+  recovery receipts and verdict reports. Absent details and the
+  unencodable-data fallback are unchanged.
+- **Typed conformer errors are kept.** A native typed command error from an
+  option or argument conformer is re-signalled as itself before node and
+  required checks, instead of being folded into usage validation. Ordinary
+  validation failures keep the existing usage aggregation.
+- **JSON body values are seeded as decoded.** A JSON body member keeps its
+  decoded value: `""` stays the empty string and `null` (or `{}`) seeds a
+  present `nil`. The bare-flag shorthand that turns an empty value into `t`
+  now applies only to the query string and form fields.
+
+### Fixed
+
+- **A client that disconnects mid-reply no longer stops a standalone
+  server.** Generated and installed launchers ignore SIGPIPE before they
+  start Emacs (launcher format v5); processes that Emacs starts keep the
+  default. An HTTP reply to a closed connection is dropped with one log
+  line instead of escaping the network filter. A host that starts
+  `emacs --batch` directly must ignore SIGPIPE itself.
+- **Repeated empty vectors are wire data.** Repeated empty plain vectors
+  are accepted as wire-data leaves; Emacs shares their identity and they
+  cannot contain cycles. Nonempty sharing and forbidden values remain
+  rejected.
+- **`make install` under an abbreviated home directory**: recording the
+  source no longer refuses a batch Emacs whose working directory is
+  abbreviated to `~/...`.
+- **`clime-reload` reloads `clime-batch-hygiene` and
+  `clime-install-manifest`** when they are loaded.
+
+### Known limitations
+
+- **Pipe and spool decoding is unchanged.** Admission rejects undeclared
+  names, but the pipe/spool decoder and its symbol interning are as in
+  0.9.0.
+- **Body form values are outside the URL text guarantee.** Values from
+  `application/x-www-form-urlencoded` and `multipart/form-data` bodies keep
+  `web-server`'s decoding: `+` becomes a space, then one percent-decode,
+  with no UTF-8 check. Multipart parts reach handlers unchanged.
+- **The single-file bundle and `package-vc` do not include the
+  `web-server` fork.** As in 0.9.0, install the fork at
+  `6f962b8a466d62c057d5e52e302d3186e0042f71` as well, or pass `-L` to a
+  checkout of it.
+- **`clime-make serve` does not run top-level dispatch.** Its top-level
+  routes answer 504 once their bound passes; start the server from your
+  own script with `clime-serve-loop` instead.
+- **Request framing timeouts are lazy**, as in 0.9.0: a quiet incomplete
+  connection is reclaimed when later input or a later connection checks
+  its deadline, and new connections are refused while 16 are held.
+
 ## 0.9.0 — 2026-11-08
 
 This release makes `{ok,data,error}` the default JSON output, adds typed

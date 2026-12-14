@@ -45,6 +45,7 @@
 (require 'clime-core)
 (require 'clime-contract)
 (require 'clime-param-type)
+(require 'clime-run)
 
 ;;; ─── Safe formatters (security boundary) ───────────────────────────────
 
@@ -138,17 +139,40 @@ valid single-line scalars and never leak trailing declaration prose."
        (concat "- Use together: " flags
                (when (plist-get constraint :required) " (required)"))))))
 
-(defun clime-skill--project-node (entry app policy nodes)
-  "Render contract ENTRY and its subtree as a manifest node."
+(defun clime-skill--output-contracts (node app policy)
+  "Project output contracts available at NODE in APP under POLICY.
+Reuse runtime preselection, including its root-first flag collisions;
+scoped parser lookup alone does not determine the actual finalizer."
+  (let (seen result)
+    (dolist (scope (cons node (clime-node-ancestors node)))
+      (dolist (option (apply #'clime-contract-options scope policy))
+        (dolist (flag (clime-option-flags option))
+          (unless (member flag seen)
+            (push flag seen)
+            (when (clime-output-format-p option)
+              (let ((selected (clime--detect-output-format app (list flag))))
+                (when selected
+                  (push (list :flag flag
+                              :contract (clime-output-response-contract selected))
+                        result))))))))
+    (nreverse result)))
+
+(defun clime-skill--project-node (entry app policy nodes &optional inherited-contracts)
+  "Render contract ENTRY and its subtree as a manifest node.
+Only contracts differing from INHERITED-CONTRACTS need local guidance."
   (let* ((node (car entry))
          (kind (cond ((clime-alias-p node) 'alias)
                      ((clime-command-p node) 'command)
                      ((clime-app-p node) 'app)
-                     (t 'group))))
+                     (t 'group)))
+         (contracts (clime-skill--output-contracts node app policy)))
     (append
      (list :kind (if (eq kind 'alias) 'command kind)
            :name (clime-node-name node)
            :path (cdr entry)
+           :output-contracts (cl-remove-if
+                              (lambda (contract) (member contract inherited-contracts))
+                              contracts)
            :help (clime-skill--first-line (clime-node-help node))
            :arguments (mapcar (lambda (arg) (clime-skill--project-arg arg policy))
                               (clime-node-args node))
@@ -171,7 +195,7 @@ valid single-line scalars and never leak trailing declaration prose."
      (when (clime-branch-p node)
        (list :commands
              (mapcar (lambda (child)
-                       (clime-skill--project-node child app policy nodes))
+                       (clime-skill--project-node child app policy nodes contracts))
                      (delq nil
                            (mapcar (lambda (child) (assq (cdr child) nodes))
                                    (clime-group-children node)))))))))
@@ -400,6 +424,26 @@ fixed order.  Requiredness is rendered by the caller."
            examples "\n")
           "\n"))
 
+(defun clime-skill--render-output-contracts (contracts)
+  "Render projected output CONTRACTS as bounded Markdown guidance."
+  (when contracts
+    (concat "\nOutput contracts (one output flag at a time):\n\n"
+            (mapconcat
+             (lambda (entry)
+               (let* ((contract (plist-get entry :contract))
+                      (text (concat "- `" (plist-get entry :flag) "`: "
+                                    (plist-get contract :summary) "\n"
+                                    (when (plist-get contract :success-example)
+                                      (concat "  Success example: `"
+                                              (plist-get contract :success-example) "`\n"
+                                              "  Failure example: `"
+                                              (plist-get contract :failure-example) "`\n")))))
+                 (when (or (> (string-bytes (encode-coding-string text 'utf-8)) 1536)
+                           (> (length (split-string text "\n" t)) 12))
+                   (error "Rendered response contract exceeds guidance budget"))
+                 text))
+             contracts "\n"))))
+
 (defun clime-skill--render-command-tree (node cmd)
   "Render NODE and its subcommands.  CMD is the invocation spelling."
   (let* ((path (plist-get node :path))
@@ -428,6 +472,7 @@ fixed order.  Requiredness is rendered by the caller."
                                (plist-get node :constraints) "\n")
                     "\n")
             parts))
+    (push (clime-skill--render-output-contracts (plist-get node :output-contracts)) parts)
     (when (plist-get node :examples)
       (push (clime-skill--render-examples (plist-get node :examples)) parts))
     (concat (apply #'concat (nreverse parts))
@@ -477,6 +522,7 @@ Deterministic: identical MANIFEST input yields byte-identical output."
     (when (plist-get manifest :version)
       (push (concat "\nVersion: " (plist-get manifest :version) "\n") out))
     (push (clime-skill--render-usage cmd) out)
+    (push (clime-skill--render-output-contracts (plist-get root :output-contracts)) out)
     (when (plist-get root :options)
       (push (concat "\n## Global options\n\n"
                     "Accepted with any command:\n\n"

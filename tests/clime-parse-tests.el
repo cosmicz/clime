@@ -1965,5 +1965,122 @@ first are read as options, not list values; here -2 is unknown."
     (should (eq (clime-parse-result-param result 'nonexistent 'fallback)
                 'fallback))))
 
+;;; Typed conformer failures (clime-bd66)
+
+(defun clime-test-bd66--run (app args)
+  "Run APP with ARGS through the real JSON boundary; return status and object."
+  (require 'clime)
+  (let ((debug-on-error nil) status)
+    (let ((output (with-output-to-string
+                    (setq status (clime-run app (cons "--json" args))))))
+      (list status (json-parse-string output :false-object :json-false)))))
+
+(defun clime-test-bd66--typed (_value &optional _param)
+  "Signal a typed refusal with complete details."
+  (signal 'clime-not-found '("Missing target" :reason fixture-missing
+                            :details (("id" . "target") ("evidence" . [1 2])))))
+
+(defun clime-test-bd66--ordinary (_value &optional _param)
+  "Signal an ordinary input validation error."
+  (error "Ordinary invalid"))
+
+(ert-deftest clime-test-parse/typed-conformer-option-and-arg ()
+  "Both conformer kinds preserve typed reason/details and process status."
+  (dolist (arg-p '(nil t))
+    (let* ((app (clime-make-app
+                 :name "typed" :json-mode t :handler #'ignore
+                 :options (unless arg-p
+                            (list (clime-make-option :name 'id :flags '("--id")
+                                   :conform #'clime-test-bd66--typed)))
+                 :args (when arg-p
+                         (list (clime-make-arg :name 'id
+                                :conform #'clime-test-bd66--typed)))))
+           (args (if arg-p '("target") '("--id" "target")))
+           (result (clime-test-bd66--run app args))
+           (object (cadr result)) (failure (gethash "error" object)))
+      (should (= 1 (car result)))
+      (should (eq :json-false (gethash "ok" object)))
+      (should (equal "fixture-missing" (gethash "reason" failure)))
+      (should (equal "Missing target" (gethash "message" failure)))
+      (should (equal "target" (gethash "id" (gethash "details" failure))))
+      (should (equal [1 2] (gethash "evidence" (gethash "details" failure)))))))
+
+(ert-deftest clime-test-parse/typed-conformer-first-condition-unchanged ()
+  "The first typed condition retains its exact symbol and data."
+  (let* ((data '("First" :reason first :details (("nested" . [1 2]))))
+         (app (clime-make-app
+               :name "first" :handler #'ignore
+               :options (list (clime-make-option :name 'id :flags '("--id")
+                               :conform (lambda (_v) (signal 'clime-rejected data))))
+               :args (list (clime-make-arg :name 'target
+                            :conform #'clime-test-bd66--typed))))
+         (err (should-error (clime-parse app '("--id" "one" "two"))
+                            :type 'clime-rejected)))
+    (should (eq 'clime-rejected (car err)))
+    (should (equal data (cdr err)))))
+
+(ert-deftest clime-test-parse/typed-conformer-mixed-usage-precedence ()
+  "Ordinary errors retain aggregation with node errors in either order."
+  (dolist (typed-first '(nil t))
+    (let* ((node-called nil)
+           (app (clime-make-app
+                 :name "mixed" :json-mode t :handler #'ignore
+                 :conform (lambda (_values _node) (setq node-called t) (error "Node invalid"))
+                 :options
+                 (list (clime-make-option :name 'a :flags '("--a")
+                         :conform (if typed-first #'clime-test-bd66--typed #'clime-test-bd66--ordinary))
+                       (clime-make-option :name 'b :flags '("--b")
+                         :conform (if typed-first #'clime-test-bd66--ordinary #'clime-test-bd66--typed)))))
+           (result (clime-test-bd66--run app '("--a" "one" "--b" "two")))
+           (failure (gethash "error" (cadr result))))
+      (should (= 2 (car result)))
+      (should (equal "clime-usage-error" (gethash "reason" failure)))
+      (should (equal (if typed-first
+                         "Node invalid; Invalid value for --b: Ordinary invalid; Invalid value for --a: Not found: \"Missing target\", :reason, fixture-missing, :details, ((\"id\" . \"target\") (\"evidence\" . [1 2]))"
+                       "Node invalid; Invalid value for --b: Not found: \"Missing target\", :reason, fixture-missing, :details, ((\"id\" . \"target\") (\"evidence\" . [1 2])); Invalid value for --a: Ordinary invalid")
+                     (gethash "message" failure)))
+      (should node-called))))
+
+(ert-deftest clime-test-parse/ordinary-conformer-keeps-node-aggregate ()
+  "Ordinary-only conformer failures keep the existing node aggregate."
+  (let* ((app (clime-make-app
+               :name "ordinary" :json-mode t :handler #'ignore
+               :conform (lambda (_values _node) (error "Node invalid"))
+               :options (list (clime-make-option :name 'a :flags '("--a")
+                               :conform #'clime-test-bd66--ordinary))))
+         (result (clime-test-bd66--run app '("--a" "one"))))
+    (should (= 2 (car result)))
+    (should (equal "Node invalid; Invalid value for --a: Ordinary invalid"
+                   (gethash "message" (gethash "error" (cadr result)))))))
+
+(ert-deftest clime-test-parse/typed-conformer-skips-node-and-required ()
+  "Typed errors stop before node conformers, requires and required checks."
+  (let* ((node-called nil)
+         (app (clime-make-app
+               :name "precedence" :json-mode t :handler #'ignore
+               :conform (lambda (values _node) (setq node-called t) values)
+               :options (list (clime-make-option :name 'id :flags '("--id") :requires '(needed)
+                               :conform #'clime-test-bd66--typed)
+                              (clime-make-option :name 'needed :flags '("--needed") :required t))))
+         (result (clime-test-bd66--run app '("--id" "one"))))
+    (should (= 1 (car result)))
+    (should (equal "fixture-missing" (gethash "reason" (gethash "error" (cadr result)))))
+    (should-not node-called)))
+
+(ert-deftest clime-test-parse/typed-conformer-malformed-fails-closed ()
+  "Malformed typed condition data reaches the result validator."
+  (let* (event
+         (app (clime-make-app
+               :name "malformed" :json-mode t :handler #'ignore
+               :on-invocation (lambda (value) (setq event value))
+               :options (list (clime-make-option :name 'id :flags '("--id")
+                               :conform (lambda (_v) (signal 'clime-not-found '(42)))))))
+         (result (clime-test-bd66--run app '("--id" "one"))))
+    (should (= 1 (car result)))
+    (should (eq 'clime-result-invalid (clime-invocation-event-error-type event)))
+    (should (eq 'runtime-error (clime-invocation-event-phase event)))
+    (should (string-match-p "signal message must be a string"
+                            (gethash "message" (gethash "error" (cadr result)))))))
+
 (provide 'clime-parse-tests)
 ;;; clime-parse-tests.el ends here

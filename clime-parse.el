@@ -145,10 +145,18 @@ not a valid bundle."
       (when all-boolean
         (nreverse flags)))))
 
-(defun clime--coerce-value (value type flag-or-name)
+(defvar clime--argv-text nil
+  "Non-nil while `clime-parse' reads launcher argv; see its ARGV-TEXT.")
+
+(defun clime--argv-text-p (token)
+  "Return non-nil when argv TOKEN is launcher text rather than stdin \"-\"."
+  (and clime--argv-text (not (equal token "-"))))
+
+(defun clime--coerce-value (value type flag-or-name &optional argv)
   "Coerce string VALUE to TYPE, signaling `clime-usage-error' on failure.
 TYPE is a type spec for `clime-resolve-type' (nil, symbol, or list).
-FLAG-OR-NAME is used in error messages."
+FLAG-OR-NAME is used in error messages.  ARGV non-nil marks VALUE as
+launcher argv, which `clime-type-parse' decodes for text types."
   (let ((resolved (condition-case err
                       (clime-resolve-type type)
                     (clime-type-error
@@ -156,21 +164,24 @@ FLAG-OR-NAME is used in error messages."
                              (list (format "%s for %s"
                                            (cadr err) flag-or-name)))))))
     (condition-case err
-        (funcall (plist-get resolved :parse) value)
+        (let ((clime-type--argv-text argv))
+          (clime-type-parse resolved value))
       (error (signal 'clime-usage-error
                      (list (format "%s for %s"
                                    (error-message-string err)
                                    flag-or-name)))))))
 
-(defun clime--transform-value (value type choices coerce flag-or-name)
+(defun clime--transform-value (value type choices coerce flag-or-name
+                                      &optional argv)
   "Coerce VALUE by TYPE, validate against CHOICES, apply COERCE fns.
 CHOICES may be a list or a function returning a list.
 Dynamic choices (functions) are skipped here and deferred to
 `clime-parse-finalize' (pass 2), enabling a setup hook to
 configure state before validation.
 COERCE is a list of functions applied in order.
-FLAG-OR-NAME is used in error messages."
-  (let* ((result (clime--coerce-value value type flag-or-name))
+FLAG-OR-NAME is used in error messages.  ARGV is passed to
+`clime--coerce-value'."
+  (let* ((result (clime--coerce-value value type flag-or-name argv))
          ;; Only validate static choices in pass 1; defer dynamic (functionp)
          (resolved (and choices (not (functionp choices)) choices)))
     (when (and resolved (not (member result resolved)))
@@ -221,7 +232,8 @@ spelling; help signals carry both."
                   (clime--negated-scope-p (cdr found)))
           (signal 'clime-usage-error
                   (list (format "Option %s does not take a value" flag))))
-        (list (clime--consume-option (car found) values value)
+        (list (clime--consume-option (car found) values value nil
+                                     (clime--argv-text-p (cdr split)))
               (1+ i)
               option-parsing))))
    ;; Known single option (including --no-X negation)
@@ -247,17 +259,20 @@ spelling; help signals carry both."
               ;; Greedy: first token unconditionally (a value is required),
               ;; then consecutive non-option tokens until `--'/option/end.
               (let ((vals (clime--consume-option
-                           opt values (clime--resolve-stdin-value (nth next-i argv))))
+                           opt values (clime--resolve-stdin-value (nth next-i argv))
+                           nil (clime--argv-text-p (nth next-i argv))))
                     (j (1+ next-i)))
                 (while (and (< j len)
                             (clime--greedy-value-token-p (nth j argv)))
                   (setq vals (clime--consume-option
-                              opt vals (clime--resolve-stdin-value (nth j argv))))
+                              opt vals (clime--resolve-stdin-value (nth j argv))
+                              nil (clime--argv-text-p (nth j argv))))
                   (cl-incf j))
                 (list vals j option-parsing))
             ;; Single value (current behavior)
             (list (clime--consume-option opt values
-                                         (clime--resolve-stdin-value (nth next-i argv)))
+                                         (clime--resolve-stdin-value (nth next-i argv))
+                                         nil (clime--argv-text-p (nth next-i argv)))
                   (+ i 2)
                   option-parsing))))))))
 
@@ -265,10 +280,11 @@ spelling; help signals carry both."
   "Return non-nil if SCOPE indicates a negated option lookup."
   (memq scope '(negated-current negated-ancestor)))
 
-(defun clime--consume-option (opt values token-value &optional negated)
+(defun clime--consume-option (opt values token-value &optional negated argv)
   "Consume option OPT into VALUES map, returning updated VALUES.
 TOKEN-VALUE is the string value for value-taking options, or nil for booleans.
-When NEGATED is non-nil, explicitly set the param to nil (for --no-X flags)."
+When NEGATED is non-nil, explicitly set the param to nil (for --no-X flags).
+ARGV non-nil marks TOKEN-VALUE as launcher argv text."
   (let ((dep (clime-option-deprecated opt)))
     (when dep
       (let ((flag (car (clime-option-flags opt))))
@@ -298,14 +314,14 @@ When NEGATED is non-nil, explicitly set the param to nil (for --no-X flags)."
                         (list token-value)))
              (flag (car (clime-option-flags opt)))
              (vals (mapcar (lambda (v)
-                             (clime--transform-value v type choices coerce flag))
+                             (clime--transform-value v type choices coerce flag argv))
                            raw-vals))
              (current (clime-values-value values name)))
         (setq val (append current vals))))
      ;; Normal value option
      (t
       (setq val (clime--transform-value token-value type choices coerce
-                                        (car (clime-option-flags opt))))))
+                                        (car (clime-option-flags opt)) argv))))
     (clime-values-set values name val 'user)))
 
 (defun clime--required-args-satisfied-p (node values)
@@ -619,7 +635,7 @@ instead, with the target's inline groups omitted by the same rule."
 
 ;;; ─── Main Parse Function ────────────────────────────────────────────────
 
-(defun clime-parse (app argv &optional skip-finalize)
+(defun clime-parse (app argv &optional skip-finalize argv-text)
   "Parse ARGV against APP command tree.
 Return a `clime-parse-result' on success.
 Signal `clime-usage-error' on parse failures.
@@ -627,7 +643,10 @@ Signal `clime-help-requested' for --help/-h/--version.
 
 When SKIP-FINALIZE is non-nil, return an unfinalized result (pass 1 only).
 The caller must call `clime-parse-finalize' to complete pass 2.
-This enables a setup hook to run between passes."
+This enables a setup hook to run between passes.
+
+ARGV-TEXT non-nil means ARGV is the launcher argv of `clime-run-batch':
+its parameter values are read as UTF-8 text for text types."
   (let ((current-node app)
         (root app)
         (option-parsing t)
@@ -637,7 +656,8 @@ This enables a setup hook to run between passes."
         (arg-index 0)
         (i 0)
         (len (length argv))
-        (clime--stdin-app app))
+        (clime--stdin-app app)
+        (clime--argv-text argv-text))
     ;; Prepare tree: parent refs, alias resolution, deep copy
     (let ((tree-copy (clime--prepare-tree app)))
       (setq app tree-copy
@@ -737,7 +757,8 @@ This enables a setup hook to run between passes."
                            (clime-arg-type arg-spec)
                            (clime-arg-choices arg-spec)
                            (clime-arg-coerce arg-spec)
-                           (format "<%s>" (clime-arg-name arg-spec)))
+                           (format "<%s>" (clime-arg-name arg-spec))
+                           (clime--argv-text-p tok))
                           rest-values))
                   (cl-incf i))))
             (let ((val (nreverse rest-values))
@@ -787,7 +808,8 @@ This enables a setup hook to run between passes."
                                   (clime-arg-type arg-spec)
                                   (clime-arg-choices arg-spec)
                                   (clime-arg-coerce arg-spec)
-                                  (format "<%s>" (clime-arg-name arg-spec)))))
+                                  (format "<%s>" (clime-arg-name arg-spec))
+                                  (clime--argv-text-p token))))
                     (let ((name (clime-arg-name arg-spec)))
                       (setq values (clime-values-set values name coerced 'user))))
                   (cl-incf arg-index)
@@ -956,47 +978,59 @@ Returns updated VALUES."
 Called in pass 2 after dynamic choices validation and env var application.
 Skips params with no value.  Returns updated VALUES map.  Each conformer
 receives (value) or (value, param) depending on arity, and returns the
-conformed value; signaled errors are written as :error entries."
-  (dolist (node nodes)
-    (dolist (opt (clime-node-options node))
-      (let ((fns (clime-option-conform opt)))
-        (when fns
-          (let* ((name (clime-option-name opt))
-                 (val (clime-values-value values name)))
-            (when val
-              (condition-case err
-                  (let ((result val))
-                    (dolist (cfn fns)
-                      (setq result (clime--call-conform cfn result opt)))
-                    (let ((src (or (clime-values-source values name) 'user)))
-                      (setq values (clime-values-set values name result src))))
-                (error
-                 (setq values
-                       (clime-values-set-error
-                        values name
-                        (format "Invalid value for %s: %s"
-                                (car (clime-option-flags opt))
-                                (error-message-string err)))))))))))
-    (dolist (arg (clime-node-args node))
-      (let ((fns (clime-arg-conform arg)))
-        (when fns
-          (let* ((name (clime-arg-name arg))
-                 (val (clime-values-value values name)))
-            (when val
-              (condition-case err
-                  (let ((result val))
-                    (dolist (cfn fns)
-                      (setq result (clime--call-conform cfn result arg)))
-                    (let ((src (or (clime-values-source values name) 'user)))
-                      (setq values (clime-values-set values name result src))))
-                (error
-                 (setq values
-                       (clime-values-set-error
-                        values name
-                        (format "Invalid value for <%s>: %s"
-                                (clime-arg-name arg)
-                                (error-message-string err))))))))))))
-  values)
+conformed value; signaled errors are written as :error entries.
+When only native typed command errors occur, re-signal the first unchanged
+before node conformers, :requires, defaults and required checks.  Any ordinary
+error preserves the existing usage aggregation, including node errors."
+  (let (first-command-error ordinary-error-p)
+    (dolist (node nodes)
+      (dolist (opt (clime-node-options node))
+        (let ((fns (clime-option-conform opt)))
+          (when fns
+            (let* ((name (clime-option-name opt))
+                   (val (clime-values-value values name)))
+              (when val
+                (condition-case err
+                    (let ((result val))
+                      (dolist (cfn fns)
+                        (setq result (clime--call-conform cfn result opt)))
+                      (let ((src (or (clime-values-source values name) 'user)))
+                        (setq values (clime-values-set values name result src))))
+                  (error
+                   (if (memq 'clime-command-error (get (car err) 'error-conditions))
+                       (unless first-command-error (setq first-command-error err))
+                     (setq ordinary-error-p t))
+                   (setq values
+                         (clime-values-set-error
+                          values name
+                          (format "Invalid value for %s: %s"
+                                  (car (clime-option-flags opt))
+                                  (error-message-string err)))))))))))
+      (dolist (arg (clime-node-args node))
+        (let ((fns (clime-arg-conform arg)))
+          (when fns
+            (let* ((name (clime-arg-name arg))
+                   (val (clime-values-value values name)))
+              (when val
+                (condition-case err
+                    (let ((result val))
+                      (dolist (cfn fns)
+                        (setq result (clime--call-conform cfn result arg)))
+                      (let ((src (or (clime-values-source values name) 'user)))
+                        (setq values (clime-values-set values name result src))))
+                  (error
+                   (if (memq 'clime-command-error (get (car err) 'error-conditions))
+                       (unless first-command-error (setq first-command-error err))
+                     (setq ordinary-error-p t))
+                   (setq values
+                         (clime-values-set-error
+                          values name
+                          (format "Invalid value for <%s>: %s"
+                                  (clime-arg-name arg)
+                                  (error-message-string err))))))))))))
+    (when (and first-command-error (not ordinary-error-p))
+      (signal (car first-command-error) (cdr first-command-error)))
+    values))
 
 (defun clime--apply-node-conform (node values)
   "Run NODE's :conform functions on VALUES, return updated VALUES.

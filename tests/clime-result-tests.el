@@ -1008,5 +1008,41 @@ the rendered-body format check does not catch it first."
       (should (equal (list (car row) (list (cdr row)))
                      (list (car row) shown))))))
 
+(ert-deftest clime-test-result/empty-vectors-are-wire-leaves ()
+  "Canonical repeated [] remain valid details through the real JSON boundary."
+  (let* ((details (json-parse-string "{\"a\":[],\"b\":[],\"nested\":{\"evidence\":[]}}"))
+         (app (clime-make-app
+               :name "empty-details" :json-mode t
+               :handler (lambda (_ctx)
+                          (signal 'clime-rejected
+                                  (list "Refused" :reason 'fixture-refused :details details)))))
+         (result (clime-test-result--cli app '("--json")))
+         (object (json-parse-string (cdr result) :false-object :json-false))
+         (failure (gethash "error" object))
+         (saved (gethash "details" failure)))
+    (should-not (clime-dispatch--wire-data-violation details))
+    (should (= 1 (car result)))
+    (should (eq :json-false (gethash "ok" object)))
+    (should (equal "fixture-refused" (gethash "reason" failure)))
+    (should (equal [] (gethash "a" saved)))
+    (should (equal [] (gethash "b" saved)))
+    (should (equal [] (gethash "evidence" (gethash "nested" saved))))))
+
+(ert-deftest clime-test-result/empty-vector-leaf-does-not-hide-forbidden-data ()
+  "Empty vectors do not exempt nonempty sharing, cycles or forbidden objects."
+  (let* ((shared (vector []))
+         (cycle (vector nil))
+         (record (record 'fixture))
+         (table (make-char-table nil)))
+    (aset cycle 0 cycle)
+    (dolist (value (list (vector shared shared) cycle
+                        (vector [] record) (vector [] table)
+                        (vector [] (lambda () nil))))
+      (should (clime-dispatch--wire-data-violation value)))
+    (let ((shared (vector 1)))
+      (should (equal "shared or circular structure"
+                     (clime-dispatch--wire-data-violation (vector shared shared)))))
+    (should-not (clime-dispatch--wire-data-violation (vector [] [])))))
+
 (provide 'clime-result-tests)
 ;;; clime-result-tests.el ends here

@@ -593,6 +593,8 @@ BODY is a mix of keyword args and child forms:
   :env-prefix STRING — prefix for env var auto-derivation
   :help STRING — app description
   :json-mode BOOL — enable built-in --json option (deprecated)
+  :around FN — wrapper of one thunk around parse, dispatch and the
+    terminal events of a CLI run (see `clime-app-around')
 
 Child forms:
   (clime-option NAME FLAGS &rest PLIST)
@@ -606,7 +608,7 @@ Child forms:
   (let* ((name-str (symbol-name name))
          (extracted (clime--extract-keywords
                      body
-                     '(:version :env-prefix :help :doc :json-mode :epilog :examples :setup :config
+                     '(:version :env-prefix :help :doc :json-mode :epilog :examples :setup :config :around
                                 :on-invocation :on-lifecycle :dotenv :surfaces :adapter-policies :options :args :children :output-formats)))
          (keywords (car extracted))
          (body-forms (cdr extracted))
@@ -617,7 +619,7 @@ Child forms:
        (setq ,name
              (clime-make-app
               :name ,name-str
-              ,@(clime--emit-kw keywords '(:version :env-prefix :help :json-mode :epilog :examples :setup :config :on-invocation :on-lifecycle :dotenv :surfaces :adapter-policies))
+              ,@(clime--emit-kw keywords '(:version :env-prefix :help :json-mode :epilog :examples :setup :config :around :on-invocation :on-lifecycle :dotenv :surfaces :adapter-policies))
               ,@(clime--emit-merged keywords classified '(:output-formats :conform :options :args :children :handler)))))))
 
 ;;; ─── DSL Form Macros ───────────────────────────────────────────────────
@@ -780,7 +782,7 @@ Child forms:
                                   flags
                                   &rest plist
                                   &key help finalize streaming encoder error-handler
-                                  hidden category deprecated
+                                  hidden category deprecated response-contract
                                   &allow-other-keys)
   "Declare an output format NAME with FLAGS.
 NAME is a symbol — the format name (e.g. json, yaml).
@@ -795,11 +797,16 @@ Keyword arguments:
   :streaming t      Emit immediately, bypass accumulator
   :encoder FN       Data → string encoder
   :error-handler FN Error handler: (msg) → side effect
+  :response-contract PLIST
+                    Quoted static plist of single-line strings: :summary,
+                    :success-example, :failure-example.  Examples cannot use
+                    backticks.  Documentation only; does not change output.
   :hidden t         Omit from help
   :category STR     Help display category
   :deprecated STR   Deprecation message or t"
   (declare (indent 2))
-  (ignore help finalize streaming encoder error-handler hidden category deprecated)
+  (ignore help finalize streaming encoder error-handler hidden category deprecated
+          response-contract)
   (clime--build-output-format (cons name (cons flags plist))))
 
 (defmacro clime-mutex (name &rest body)

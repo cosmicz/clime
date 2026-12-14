@@ -511,5 +511,418 @@ event; under `debug-on-error' it escapes after an explicit `aborted' record."
                              "blocked")))))
       (setf (clime-app-on-invocation clime-test--dispatch-core-app) nil))))
 
+;;; Shared admission: trusted adapter preparation never bypasses declarations.
+
+(defvar clime-test-dispatch--admission-handled 0)
+(defvar clime-test-dispatch--admission-conformed 0)
+(defvar clime-test-dispatch--admission-defaulted 0)
+(defvar clime-test-dispatch--admission-context nil)
+(defvar clime-test-dispatch--admission-events nil)
+
+(declare-function clime-dispatch--input-plan-create "clime-dispatch" (&rest slots))
+(declare-function clime-dispatch--resolve-inputs "clime-dispatch" (node raw &optional canonical surface))
+(declare-function clime-dispatch--wire-input-plan "clime-dispatch" (request format))
+
+(defun clime-test-dispatch--admission-default ()
+  "Count actual lazy default evaluation."
+  (cl-incf clime-test-dispatch--admission-defaulted)
+  "DEFAULT")
+
+(defun clime-test-dispatch--admission-app (&optional name)
+  "Build an app declaring NAME, ancestor, arg, payload and promoted options."
+  (clime-make-app
+   :name "admission" :version "1"
+   :options (list (clime-make-option :name 'ancestor :flags '("--ancestor")))
+   :on-invocation (list (lambda (event) (push event clime-test-dispatch--admission-events)))
+   :children
+   (list
+    (cons "run"
+          (clime-make-command
+           :name "run"
+           :args (list (clime-make-arg :name 'arg :required nil))
+           :options (list (clime-make-option
+                           :name (or name 'name) :flags '("--name")
+                           :default #'clime-test-dispatch--admission-default
+                           :conform (lambda (value _param)
+                                      (cl-incf clime-test-dispatch--admission-conformed) value))
+                          (clime-make-option :name 'payload :flags '("--payload")))
+           :handler (lambda (ctx)
+                      (cl-incf clime-test-dispatch--admission-handled)
+                      (setq clime-test-dispatch--admission-context ctx)
+                      (prin1-to-string (clime-context-params ctx)))))
+    (cons "promoted"
+          (clime-make-group :name "promoted" :inline t
+                            :options (list (clime-make-option :name 'promoted :flags '("--promoted"))))))))
+
+(defun clime-test-dispatch--admission-send (app adapter pairs &optional metadata path)
+  "Send APP ADAPTER PAIRS and METADATA on PATH; return core response and wire."
+  (require 'clime-serve)
+  (require 'clime-pipe)
+  (require 'clime-spool)
+  (let ((run (symbol-function 'clime-dispatch-run-request)) response wire)
+    (cl-letf (((symbol-function 'clime-dispatch-run-request)
+               (lambda (&rest args) (setq response (apply run args)))))
+      (setq wire
+            (if (eq adapter 'http)
+                (clime-serve--dispatch
+                 app (or path '("run"))
+                 (mapcar (lambda (pair) (cons (if (symbolp (car pair))
+                                                  (symbol-name (car pair)) (car pair)) (cdr pair))) pairs))
+              (let ((frame (list (if (eq adapter 'pipe) :clime/pipe-request :clime/spool-request) 1
+                                 :id "vi05" :path (or path '("run"))
+                                 :inputs (mapcar (lambda (pair)
+                                                   (list :name (if (symbolp (car pair)) (car pair)
+                                                                 (make-symbol (car pair)))
+                                                         :value (cdr pair) :source adapter)) pairs)
+                                 :metadata metadata)))
+                (if (eq adapter 'pipe) (clime-pipe-dispatch-frame app frame)
+                  (clime-spool-dispatch-frame app frame))))))
+    (list :response response :wire wire)))
+
+(ert-deftest clime-test-dispatch/admission-atomic-unknown ()
+  "Known then unknown refuses before seed, conformers, defaults or handler."
+  (dolist (adapter '(pipe spool http))
+    (dolist (name (list (make-symbol "vi05-private-name") 'car))
+      (let ((clime-test-dispatch--admission-handled 0)
+            (clime-test-dispatch--admission-conformed 0)
+            (clime-test-dispatch--admission-defaulted 0)
+            (clime-test-dispatch--admission-events nil)
+            (seeds 0) (seed (symbol-function 'clime-dispatch-seed-inputs)))
+        (cl-letf (((symbol-function 'clime-dispatch-seed-inputs)
+                   (lambda (&rest args) (cl-incf seeds) (apply seed args))))
+          (let* ((result (clime-test-dispatch--admission-send
+                          (clime-test-dispatch--admission-app) adapter
+                          (list '(name . "known") (cons name "VALUE-CANARY"))))
+                 (response (plist-get result :response))
+                 (wire (plist-get result :wire)))
+            (should (= 400 (clime-dispatch-response-status response)))
+            (should (eq 'rejected (clime-dispatch-response-outcome response)))
+            (should (eq 'unknown-parameter (plist-get (clime-dispatch-response-error response) :reason)))
+            (should (eq (if (eq adapter 'http) 'clime-serve-unknown-parameter
+                          'clime-dispatch-unknown-parameter)
+                        (clime-dispatch-response-error-type response)))
+            (should (equal "Unknown request parameter" (clime-dispatch-response-error-message response)))
+            (unless (eq adapter 'http)
+              (should (= 400 (plist-get (cddr wire) :status)))
+              (should (equal "vi05" (plist-get (cddr wire) :id))))
+            (should-not (string-match-p "VALUE-CANARY\\|vi05-private-name" (prin1-to-string wire)))))
+        (should (= 0 seeds))
+        (should (= 0 clime-test-dispatch--admission-handled))
+        (should (= 0 clime-test-dispatch--admission-conformed))
+        (should (= 0 clime-test-dispatch--admission-defaulted))
+        (should (= 1 (length clime-test-dispatch--admission-events)))
+        (should (= 400 (clime-invocation-event-response-status
+                        (car clime-test-dispatch--admission-events))))))))
+
+(ert-deftest clime-test-dispatch/admission-declarations-and-order ()
+  "Node, ancestor, positional and promoted names reach the handler in order."
+  (dolist (adapter '(http pipe spool))
+    (let ((clime-test-dispatch--admission-context nil))
+      (let ((response (plist-get (clime-test-dispatch--admission-send
+                                  (clime-test-dispatch--admission-app) adapter
+                                  '((name . "first") (ancestor . "outer") (arg . "positional")
+                                    (promoted . "inline") (name . "last"))) :response)))
+        (should (= 200 (clime-dispatch-response-status response)))
+        (dolist (pair '((name . "last") (ancestor . "outer") (arg . "positional") (promoted . "inline")))
+          (should (equal (cdr pair) (clime-ctx-get clime-test-dispatch--admission-context (car pair)))))))))
+
+(ert-deftest clime-test-dispatch/admission-owned-wire-and-canonical ()
+  "Wire text resolves to owned symbols; canonical look-alikes refuse."
+  (let* ((owned (make-symbol "owned")) (lookalike (make-symbol "owned"))
+         (app (clime-test-dispatch--admission-app owned)))
+    (dolist (adapter '(http pipe spool))
+      (let ((clime-test-dispatch--admission-context nil))
+        (should (= 200 (clime-dispatch-response-status
+                        (plist-get (clime-test-dispatch--admission-send app adapter
+                                                                        (list (cons lookalike "changed"))) :response))))
+        (should (equal "changed" (clime-ctx-get clime-test-dispatch--admission-context owned)))
+        (should-not (clime-ctx-get clime-test-dispatch--admission-context lookalike))))
+    (let* ((input (clime-make-dispatch-input :name owned :value "canonical" :source 'query))
+           (inputs (list input)) (metadata '(:http-inputs ((:name "poison" :value "secret"))))
+           (request (clime-make-dispatch-request :surface 'serve :adapter 'http :path '("run")
+                                                 :inputs inputs :metadata metadata)))
+      (should (= 200 (clime-dispatch-response-status (clime-dispatch-run-request app request))))
+      (should (eq inputs (clime-dispatch-request-inputs request)))
+      (should (eq input (car (clime-dispatch-request-inputs request))))
+      (should (eq metadata (clime-dispatch-request-metadata request)))
+      (let ((bad (clime-make-dispatch-request
+                  :surface 'serve :adapter 'http :path '("run")
+                  :inputs (list (clime-make-dispatch-input :name lookalike :value "secret")))))
+        (should (= 400 (clime-dispatch-response-status (clime-dispatch-run-request app bad))))))))
+
+(ert-deftest clime-test-dispatch/admission-target-authority ()
+  "A different target or RAW-less target cannot hide undeclared canonical data."
+  (dolist (different '(nil t))
+    (let* ((app (clime-test-dispatch--admission-app))
+           (request (clime-make-dispatch-request
+                     :surface 'serve :adapter 'pipe :path '("run")
+                     :inputs (list (clime-make-dispatch-input :name (if different 'name 'unknown)
+                                                              :value "original"))))
+           (target (copy-sequence request))
+           (clime-test-dispatch--admission-handled 0) (seeds 0))
+      (when different
+        (setf (clime-dispatch-request-inputs target)
+              (list (clime-make-dispatch-input :name 'unknown :value "target"))))
+      (cl-letf (((symbol-function 'clime-dispatch-seed-inputs)
+                 (lambda (&rest _) (cl-incf seeds) nil)))
+        (let ((response (clime-dispatch-run-request
+                         app request nil :input-preparer
+                         (lambda (_request _format)
+                           (clime-dispatch--input-plan-create :target target)))))
+          (should (= 400 (clime-dispatch-response-status response)))
+          (should (eq 'unknown-parameter (plist-get (clime-dispatch-response-error response) :reason)))))
+      (should (= 0 seeds))
+      (should (= 0 clime-test-dispatch--admission-handled)))))
+
+(ert-deftest clime-test-dispatch/admission-resolved-list-authority ()
+  "The seeder consumes the resolver return, never the request's old list."
+  (let* ((app (clime-test-dispatch--admission-app))
+         (inputs (list (clime-make-dispatch-input :name 'name :value "original")))
+         (request (clime-make-dispatch-request :surface 'serve :adapter 'pipe :path '("run") :inputs inputs))
+         (resolved (list (clime-make-dispatch-input :name 'name :value "RESOLVED")))
+         (clime-test-dispatch--admission-context nil) (calls 0))
+    (cl-letf (((symbol-function 'clime-dispatch--resolve-inputs)
+               (lambda (_node _raw canonical &optional _surface)
+                 (cl-incf calls) (should (eq canonical inputs)) resolved)))
+      (should (= 200 (clime-dispatch-response-status (clime-dispatch-run-request app request)))))
+    (should (= 1 calls))
+    (should (equal "RESOLVED" (clime-ctx-get clime-test-dispatch--admission-context 'name)))
+    (should (eq inputs (clime-dispatch-request-inputs request)))))
+
+(ert-deftest clime-test-dispatch/admission-once-and-policy-first ()
+  "Each adapter reaches one check; policy and route refusal reach none."
+  (require 'clime-serve)
+  (dolist (adapter '(http pipe spool))
+    (let ((resolver (symbol-function 'clime-dispatch--resolve-inputs)) (calls 0))
+      (cl-letf (((symbol-function 'clime-dispatch--resolve-inputs)
+                 (lambda (&rest args) (cl-incf calls) (apply resolver args))))
+        (should (= 200 (clime-dispatch-response-status
+                        (plist-get (clime-test-dispatch--admission-send
+                                    (clime-test-dispatch--admission-app) adapter '((name . "changed"))) :response))))
+        (should (= 1 calls)))))
+  (let* ((app (clime-test-dispatch--admission-app))
+         (request (clime-make-dispatch-request
+                   :surface 'serve :adapter 'pipe :path '("run")
+                   :inputs (list (clime-make-dispatch-input :name 'unknown :value "CANARY"))))
+         (calls 0))
+    (cl-letf (((symbol-function 'clime-dispatch--resolve-inputs)
+               (lambda (&rest _) (cl-incf calls) (ert-fail "Admission preceded refusal"))))
+      (let ((response (clime-dispatch-run-request
+                       app request nil :policy-rejector
+                       (lambda (&rest _) (clime-make-dispatch-response
+                                          :outcome 'rejected :body "policy" :adapter-data '(:status 403))))))
+        (should (= 403 (clime-dispatch-response-status response))))
+      (setf (clime-dispatch-request-path request) '("missing"))
+      (should (= 404 (clime-dispatch-response-status (clime-dispatch-run-request app request))))
+      (should (= 0 calls)))))
+
+(ert-deftest clime-test-dispatch/admission-metadata-is-not-mode ()
+  "Wire metadata cannot inject names, select canonical trust or bypass policy."
+  (dolist (adapter '(pipe spool))
+    (let ((clime-test-dispatch--admission-context nil)
+          (metadata '(:http-inputs ((:name "poison" :value "INJECTED" :source json-body))
+                                   :http-input-sources (json-body) :source canonical)))
+      (should (= 200 (clime-dispatch-response-status
+                      (plist-get (clime-test-dispatch--admission-send
+                                  (clime-test-dispatch--admission-app) adapter
+                                  '((name . "actual")) metadata) :response))))
+      (should (equal "actual" (clime-ctx-get clime-test-dispatch--admission-context 'name)))
+      (should-not (clime-ctx-get clime-test-dispatch--admission-context 'poison))
+      (should (= 400 (clime-dispatch-response-status
+                      (plist-get (clime-test-dispatch--admission-send
+                                  (clime-test-dispatch--admission-app) adapter
+                                  '((name . "actual") (unknown . "CANARY")) metadata) :response)))))))
+
+(ert-deftest clime-test-dispatch/admission-wire-ownership-and-payload ()
+  "Wire preparation owns new records but borrows untouched provenance and data."
+  (dolist (adapter '(pipe spool))
+    (let* ((payload '(("dynamic" . ["nested"])))
+           (input (clime-make-dispatch-input :name 'payload :value payload :source 'user
+                                             :metadata '(:tag "borrowed")))
+           (inputs (list input)) (metadata '(:session "borrowed"))
+           (request (clime-make-dispatch-request :surface 'serve :adapter adapter :path '("run")
+                                                 :inputs inputs :metadata metadata))
+           (clime-test-dispatch--admission-context nil)
+           (response (clime-dispatch-run-request
+                      (clime-test-dispatch--admission-app) request nil
+                      :input-preparer #'clime-dispatch--wire-input-plan)))
+      (should (= 200 (clime-dispatch-response-status response)))
+      (should (equal payload (clime-ctx-get clime-test-dispatch--admission-context 'payload)))
+      (should (eq inputs (clime-dispatch-request-inputs request)))
+      (should (eq metadata (clime-dispatch-request-metadata request)))
+      (should (eq input (car (clime-dispatch-request-inputs request))))
+      (let* ((owned (clime-context-request clime-test-dispatch--admission-context))
+             (actual (car (clime-dispatch-request-inputs owned))))
+        (should-not (eq owned request))
+        (should-not (eq actual input))
+        (should (eq 'user (clime-dispatch-input-source actual)))
+        (should (eq (clime-dispatch-input-metadata input) (clime-dispatch-input-metadata actual)))
+        (should (eq payload (clime-dispatch-input-value actual)))))))
+
+(ert-deftest clime-test-dispatch/admission-owner-surfaces ()
+  "Eligible owners win by scope; hidden owners remain eligible."
+  (dolist (adapter '(http pipe spool))
+    (dolist (eligible '(nil t))
+      (let* ((near (make-symbol "shared")) (far (make-symbol "shared"))
+             (app (clime-test-dispatch--admission-app))
+             (run (cdr (assoc "run" (clime-group-children app))))
+             (inner (clime-make-group
+                     :name "inner" :inline t :hidden t
+                     :options (list (clime-make-option :name near :flags '("--near"))
+                                    (clime-make-option :name 'private :flags '("--private")))))
+             (outer (clime-make-group :name "outer" :inline t
+                                      :surfaces (if eligible '(serve) '(cli invoke))
+                                      :children (list (cons "inner" inner))))
+             (clime-test-dispatch--admission-context nil))
+        (setf (clime-node-options app) (list (clime-make-option :name far :flags '("--far"))))
+        (setf (clime-group-children run) (list (cons "outer" outer)))
+        (should (= 200 (clime-dispatch-response-status
+                        (plist-get (clime-test-dispatch--admission-send app adapter '((shared . "visible"))) :response))))
+        (should (equal "visible" (clime-ctx-get clime-test-dispatch--admission-context (if eligible near far))))
+        (should-not (clime-ctx-get clime-test-dispatch--admission-context (if eligible far near)))
+        (let ((clime-test-dispatch--admission-handled 0)
+              (seeds 0) (seed (symbol-function 'clime-dispatch-seed-inputs)))
+          (cl-letf (((symbol-function 'clime-dispatch-seed-inputs)
+                     (lambda (&rest args) (cl-incf seeds) (apply seed args))))
+            (should (= (if eligible 200 400)
+                       (clime-dispatch-response-status
+                        (plist-get (clime-test-dispatch--admission-send app adapter '((private . "hidden"))) :response)))))
+          (should (= (if eligible 1 0) seeds))
+          (should (= (if eligible 1 0) clime-test-dispatch--admission-handled)))))))
+
+(ert-deftest clime-test-dispatch/admission-nearest-and-exact ()
+  "Node wins over distinct ancestor symbols; siblings and descendants grant nothing."
+  (dolist (adapter '(http pipe spool))
+    (let* ((near (make-symbol "name")) (far (make-symbol "name"))
+           (app (clime-test-dispatch--admission-app near))
+           (run (cdr (assoc "run" (clime-group-children app))))
+           (clime-test-dispatch--admission-context nil))
+      (setf (clime-node-options app) (list (clime-make-option :name far :flags '("--far")))
+            (clime-group-children run)
+            (list (cons "child" (clime-make-command
+                                 :name "child" :handler #'ignore
+                                 :options (list (clime-make-option :name 'descendant :flags '("--descendant"))))))
+            (clime-group-children app)
+            (append (clime-group-children app)
+                    (list (cons "sibling" (clime-make-command
+                                           :name "sibling" :handler #'ignore
+                                           :options (list (clime-make-option :name 'sibling :flags '("--sibling"))))))))
+      (should (= 200 (clime-dispatch-response-status
+                      (plist-get (clime-test-dispatch--admission-send app adapter '((name . "near"))) :response))))
+      (should (equal "near" (clime-ctx-get clime-test-dispatch--admission-context near)))
+      (should-not (clime-ctx-get clime-test-dispatch--admission-context far))
+      (dolist (bad '(sibling descendant car --name NAME))
+        (should (= 400 (clime-dispatch-response-status
+                        (plist-get (clime-test-dispatch--admission-send app adapter (list (cons bad "CANARY"))) :response))))))))
+
+(ert-deftest clime-test-dispatch/admission-alias-current-vals-precedence ()
+  "Admission follows prepared aliases and preserves current user-over-vals behavior."
+  (dolist (adapter '(http pipe spool))
+    (let ((app (clime-test-dispatch--admission-app))
+          (clime-test-dispatch--admission-context nil))
+      (setf (clime-group-children app)
+            (append (clime-group-children app)
+                    (list (cons "alias" (clime-alias--create
+                                         :name "alias" :target '("run") :vals '((name . "locked")))))))
+      (should (= 200 (clime-dispatch-response-status
+                      (plist-get (clime-test-dispatch--admission-send app adapter nil nil '("alias")) :response))))
+      (should (equal "locked" (clime-ctx-get clime-test-dispatch--admission-context 'name)))
+      ;; clime-ufoi owns this policy finding; admission must not silently fix it.
+      (should (= 200 (clime-dispatch-response-status
+                      (plist-get (clime-test-dispatch--admission-send app adapter '((name . "USER")) nil '("alias")) :response))))
+      (should (equal "USER" (clime-ctx-get clime-test-dispatch--admission-context 'name))))))
+
+(ert-deftest clime-test-dispatch/admission-no-intern-and-hook-contract ()
+  "Shared resolution refuses fresh names without growing the global obarray."
+  (require 'clime-serve)
+  (let* ((app (clime--prepare-tree (clime-test-dispatch--admission-app)))
+         (node (plist-get (clime-dispatch-walk-path app '("run")) :node))
+         (name (format "vi05-untrusted-%s" (make-temp-name "")))
+         (before 0) (after 0))
+    (mapatoms (lambda (_) (cl-incf before)))
+    (should-not (intern-soft name))
+    (should-error (clime-dispatch--resolve-inputs
+                   node (list (list :name name :value "secret" :source 'user)))
+                  :type 'clime-dispatch-unknown-parameter)
+    (mapatoms (lambda (_) (cl-incf after)))
+    (should (= before after))
+    (should-not (intern-soft name)))
+  (let ((doc (documentation 'clime-dispatch-run-request)))
+    (dolist (phrase '("trusted adapters only" "Admission is unconditional" "not an exemption hook"))
+      (should (string-match-p phrase doc))))
+  (should (eq (indirect-function 'clime-serve--resolve-inputs)
+              (indirect-function 'clime-dispatch--resolve-inputs))))
+
+;;; ─── Source-sensitive seeding ───────────────────────────────────────────
+
+(defun clime-test-dispatch--seeded (source value)
+  "Return the values entry for `x' after seeding VALUE from SOURCE."
+  (clime-values-get
+   (clime-dispatch-seed-inputs
+    nil (list (clime-make-dispatch-input :name 'x :value value :source source)))
+   'x))
+
+(ert-deftest clime-test-dispatch/seed-bare-flag-shorthand-is-query-only ()
+  "Only query/form nil or empty values seed t; other sources keep them."
+  (clime-test-dispatch--require-port)
+  (dolist (value '(nil ""))
+    (should (equal '(:value t :source user)
+                   (clime-test-dispatch--seeded 'query value)))
+    (dolist (source '(json-body spool pipe user))
+      (should (equal (list :value value :source 'user)
+                     (clime-test-dispatch--seeded source value)))))
+  (dolist (value '(:json-false t 0 [] [1 "two"] "text"))
+    (dolist (source '(query json-body))
+      (should (equal (list :value value :source 'user)
+                     (clime-test-dispatch--seeded source value))))))
+
+(defvar clime-test-dispatch--seeded-params nil
+  "Context params captured by the seeding probe handler.")
+
+(defun clime-test-dispatch--seeding-app ()
+  "Return an app whose `probe' command captures its context params."
+  (clime-make-app
+   :name "seeding" :version "1"
+   :children
+   (list (cons "probe"
+               (clime-make-command
+                :name "probe"
+                :options (mapcar (lambda (name)
+                                   (clime-make-option
+                                    :name name :flags (list (format "--%s" name))))
+                                 '(blank missing hollow off on zero items))
+                :handler (lambda (ctx)
+                           (setq clime-test-dispatch--seeded-params
+                                 (clime-context-params ctx))
+                           "ok"))))))
+
+(defun clime-test-dispatch--should-keep-json-values (params)
+  "Assert PARAMS kept the decoded JSON body values and their presence."
+  (should (equal "" (plist-get params 'blank)))
+  (dolist (name '(missing hollow))
+    (should (plist-member params name))
+    (should (null (plist-get params name))))
+  (should (eq :json-false (plist-get params 'off)))
+  (should (eq t (plist-get params 'on)))
+  (should (eql 0 (plist-get params 'zero)))
+  (should (equal [1 "two"] (plist-get params 'items))))
+
+(ert-deftest clime-test-dispatch/run-request-keeps-json-body-null-and-empty ()
+  "Direct dispatch keeps present JSON body empty strings and nulls."
+  (clime-test-dispatch--require-port)
+  (setq clime-test-dispatch--seeded-params 'unset)
+  (let* ((inputs (mapcar (lambda (pair)
+                           (clime-make-dispatch-input
+                            :name (car pair) :value (cdr pair) :source 'json-body))
+                         '((blank . "") (missing) (hollow) (off . :json-false)
+                           (on . t) (zero . 0) (items . [1 "two"]))))
+         (request (clime-make-dispatch-request
+                   :surface 'serve :adapter 'http :path '("probe") :inputs inputs))
+         (response (clime-dispatch-run-request
+                    (clime-test-dispatch--seeding-app) request)))
+    (should (eq 'completed (clime-dispatch-response-outcome response)))
+    (clime-test-dispatch--should-keep-json-values
+     clime-test-dispatch--seeded-params)))
+
 (provide 'clime-dispatch-tests)
 ;;; clime-dispatch-tests.el ends here

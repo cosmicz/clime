@@ -1001,5 +1001,244 @@ the parser accepts --deep at the command's position."
     (should (string-search "`--csv`" out))
     (should (string-search "- Mutually exclusive: `--table`, `--csv`" out))))
 
+;;; Response contracts (clime-nwp8)
+
+(defconst clime-skill-test--response-contract
+  '(:summary "Application payload; inspect error on failure."
+    :success-example "{\"value\":1}"
+    :failure-example "{\"error\":\"refused\"}"))
+
+(defun clime-skill-test--response (app &rest path)
+  "Return projected output contracts for APP at PATH."
+  (plist-get (apply #'clime-skill-test--node
+                    (clime-skill-manifest app) path) :output-contracts))
+
+(ert-deftest clime-test-skill/response-default-and-examples ()
+  (dolist (app (list (clime-app default-cli :json-mode t)
+                     (clime-app explicit-cli
+                       (clime-output-format json ("--json")))))
+    (let* ((contract (plist-get (car (clime-skill-test--response app)) :contract))
+           (text (clime-skill-render (clime-skill-manifest app))))
+      (should (eq 'default (plist-get contract :kind)))
+      (should (string-match-p "Check.*ok.*before.*data" text))
+      (clime-test-json-success-data (plist-get contract :success-example))
+      (clime-test-json-error (plist-get contract :failure-example))
+      (should (string-match-p "error.details" text)))))
+
+(ert-deftest clime-test-skill/response-examples-conform-to-real-runner ()
+  (let* ((app (clime-make-app :name "examples" :json-mode t
+               :handler (lambda (_) '((value . 1)))))
+         (contract (plist-get (car (clime-skill-test--response app)) :contract)))
+    (dolist (key '(:success-example :failure-example))
+      (when (eq key :failure-example)
+        (setf (clime-node-handler app)
+              (lambda (_) (signal 'clime-rejected '("Refused" :reason refused)))))
+      ;; Exercise normal CLI error rendering even when ERT enables debugging.
+      (let* ((debug-on-error nil)
+             (status nil)
+             (actual (with-output-to-string
+                       (setq status (clime-run app '("--json")))))
+             (json-object-type 'alist)
+             (json-false :json-false))
+        (should (= status (if (eq key :success-example) 0 1)))
+        (should (equal (json-read-from-string (plist-get contract key))
+                       (json-read-from-string actual)))))))
+
+(ert-deftest clime-test-skill/response-nondefault-never-promises-envelope ()
+  (dolist (args (list (list :finalize (lambda (_i _r _e) nil))
+                     (list :finalize (lambda (_i _r _e _result) nil))
+                     (list :streaming t)
+                     (list :error-handler (lambda (_msg) (error "callback executed")))))
+    (let* ((fmt (apply #'clime-make-output-format :name 'json
+                       :flags '("--json") args))
+           (app (clime-make-app :name "custom" :output-formats (list fmt)))
+           (text (clime-skill-render (clime-skill-manifest app))))
+      (should (eq 'unspecified
+                  (plist-get (plist-get (car (clime-skill-test--response app))
+                                        :contract) :kind)))
+      (should (string-match-p "app-specific/unspecified" text))
+      (should-not (string-match-p "Check.*ok.*before.*data" text)))))
+
+(ert-deftest clime-test-skill/response-custom-static-and-encoder-unknown ()
+  (let* ((app (clime-app custom-cli
+                (clime-output-format json ("--json")
+                  :finalize (lambda (&rest _) (error "must not execute"))
+                  :encoder (lambda (_) (error "must not encode"))
+                  :response-contract clime-skill-test--response-contract)))
+         (text (clime-skill-render (clime-skill-manifest app))))
+    (should (string-match-p "Application payload" text))
+    (should (string-match-p (regexp-quote "{\"value\":1}") text))
+    (should-not (string-match-p "Check.*ok.*before.*data" text)))
+  (let* ((app (clime-app unknown-cli
+                (clime-output-format json ("--json")
+                  :encoder (lambda (_) (error "must not encode")))))
+         (contract (plist-get (car (clime-skill-test--response app)) :contract)))
+    (should (eq 'default (plist-get contract :kind)))
+    (should (string-match-p "encoder-specific" (plist-get contract :summary)))
+    (should-not (string-prefix-p "{" (plist-get contract :success-example)))))
+
+(ert-deftest clime-test-skill/response-metadata-closed-and-bounded ()
+  (dolist (bad (list t (lambda () nil) '(:summary "x")
+                     '(:summary "x" :success-example "y" :failure-example "z" :extra "x")
+                     '(:summary "x" :summary "x" :success-example "y" :failure-example "z")
+                     '(:summary 1 :success-example "y" :failure-example "z")
+                     (list :summary (make-string 513 ?x)
+                           :success-example "y" :failure-example "z")
+                     (list :summary "x" :success-example (make-string 385 ?x)
+                           :failure-example "z")
+                     (list :summary (make-string 200 ?界)
+                           :success-example "y" :failure-example "z")
+                     (list :summary (make-string 13 ?\n)
+                           :success-example "y" :failure-example "z")))
+    (should-error (clime-make-output-format :name 'json :response-contract bad)))
+  ;; Direct struct mutation must not bypass the projection boundary.
+  (let* ((app (clime-app mutable :json-mode t))
+         (fmt (car (clime-app-output-formats app))))
+    (setf (clime-output-format-response-contract fmt) '(:summary "incomplete"))
+    (should-error (clime-skill-manifest app))))
+
+(ert-deftest clime-test-skill/response-canonical-cannot-be-overridden ()
+  (let ((app (clime-app default-cli
+               (clime-output-format json ("--json")
+                 :response-contract clime-skill-test--response-contract))))
+    (should (eq 'default
+                (plist-get (plist-get (car (clime-skill-test--response app))
+                                      :contract) :kind)))))
+
+(ert-deftest clime-test-skill/response-inheritance-and-colliding-overrides ()
+  (let ((app (clime-app scopes
+               (clime-output-format json ("--json"))
+               (clime-command normal (clime-handler (_) nil))
+               (clime-group custom
+                 (clime-output-format custom-json ("--custom-json")
+                   :finalize (lambda (&rest _) nil))
+                 (clime-command go (clime-handler (_) nil)))
+               (clime-group separate
+                 (clime-output-format raw ("--raw")
+                   :finalize (lambda (&rest _) nil)
+                   :response-contract clime-skill-test--response-contract)
+                 (clime-command go (clime-handler (_) nil))))))
+    (should-not (clime-skill-test--response app "normal"))
+    (should (eq 'unspecified (plist-get (plist-get
+                    (car (clime-skill-test--response app "custom")) :contract) :kind)))
+    (should (= 1 (length (clime-skill-test--response app "custom"))))
+    (let ((separate (clime-skill-test--response app "separate")))
+      (should (= 1 (length separate)))
+      (should (memq 'custom (mapcar (lambda (x) (plist-get (plist-get x :contract) :kind))
+                                    separate))))))
+
+(ert-deftest clime-test-skill/response-root-child-collision-is-refused ()
+  ;; Do not fabricate a supported override: constructors reject this tree.
+  (should-error
+   (clime-app collision
+     (clime-output-format json ("--json"))
+     (clime-group child
+       (clime-output-format json ("--json") :finalize (lambda (&rest _) nil))
+       (clime-command go (clime-handler (_) nil))))))
+
+(ert-deftest clime-test-skill/response-sibling-preselection-is-runtime-order ()
+  (let ((app (clime-app siblings
+               (clime-group first
+                 (clime-output-format json ("--json")
+                   :finalize (lambda (items _retval _errors) (car items))
+                   :response-contract clime-skill-test--response-contract)
+                 (clime-command go (clime-handler (_) nil)))
+               (clime-group second
+                 (clime-output-format json ("--json"))
+                 (clime-command go
+                   (clime-handler (_) (clime-out '((value . 1)))))))))
+    (should (eq 'custom (plist-get (plist-get
+                       (car (clime-skill-test--response app "second")) :contract) :kind)))
+    (should-not (clime-skill-test--response app))
+    (let ((json-object-type 'alist))
+      (should (equal (json-read-from-string
+                       (plist-get clime-skill-test--response-contract :success-example))
+                     (json-read-from-string
+                       (with-output-to-string
+                         (should (= 0 (clime-run app '("second" "go" "--json")))))))))))
+
+(ert-deftest clime-test-skill/response-static-safety-and-targets ()
+  (let* ((app (clime-app safe-contract :json-mode t
+                :setup (lambda (&rest _) (error "setup executed"))
+                :config (lambda (&rest _) (error "config executed"))
+                (clime-command go
+                  (clime-handler (_) (error "handler executed")))))
+         (manifest (cl-letf (((symbol-function 'getenv)
+                             (lambda (&rest _) (error "environment read")))
+                            ((symbol-function 'clime-dotenv-load)
+                             (lambda (&rest _) (error "dotenv read"))))
+                     (clime-skill-manifest app)))
+         (expected (clime-skill-render manifest))
+         (dir (make-temp-file "clime-contract-targets-" t)))
+    (should (string-match-p "Check.*ok.*before.*data" expected))
+    (unwind-protect
+        (dolist (target '(portable codex claude))
+          (let ((path (clime-skill-write manifest :target target
+                         :output (expand-file-name
+                                  (concat (symbol-name target) "/safe-contract") dir))))
+            (with-temp-buffer
+              (insert-file-contents (expand-file-name "SKILL.md" path))
+              (should (equal expected (buffer-string))))))
+      (delete-directory dir t))))
+
+(ert-deftest clime-test-skill/response-inherited-guide-rendered-once ()
+  (let* ((app (clime-app once :json-mode t
+                (clime-command one (clime-handler (_) nil))
+                (clime-command two (clime-handler (_) nil))
+                (clime-group nested
+                  (clime-command three (clime-handler (_) nil))
+                  (clime-command four (clime-handler (_) nil)))))
+         (text (clime-skill-render (clime-skill-manifest app))))
+    (with-temp-buffer
+      (insert text)
+      (should (= 1 (how-many "Output contracts" (point-min) (point-max))))
+      (should (= 1 (how-many "Check ok before reading data" (point-min) (point-max)))))))
+
+(ert-deftest clime-test-skill/response-metadata-cannot-inject-markdown ()
+  (dolist (field '(:summary :success-example :failure-example))
+    (dolist (separator '(?\n ?\r #x85 #x2028 #x2029))
+      (let ((declaration (copy-sequence clime-skill-test--response-contract)))
+        (setq declaration
+              (plist-put declaration field
+                         (concat "safe" (string separator) "## Injected heading")))
+        (should-error (clime-make-output-format :name 'custom
+                        :response-contract declaration)))))
+  (dolist (field '(:success-example :failure-example))
+    (let ((declaration (copy-sequence clime-skill-test--response-contract)))
+      (setq declaration (plist-put declaration field "{\"value\":\"` forged bullet\"}"))
+      (should-error (clime-make-output-format :name 'custom
+                      :response-contract declaration))))
+  ;; Mutating a valid struct cannot bypass the same checks at export time.
+  (let* ((app (clime-app injection
+                (clime-output-format custom ("--custom")
+                  :finalize (lambda (&rest _) nil)
+                  :response-contract clime-skill-test--response-contract)))
+         (format (car (clime-app-output-formats app))))
+    (setf (clime-output-format-response-contract format)
+          '(:summary "safe\n## Injected heading"
+            :success-example "{}\u0060\n- forged bullet"
+            :failure-example "{\"error\":\"no\"}"))
+    (should-error (clime-skill-render (clime-skill-manifest app)))))
+
+(ert-deftest clime-test-skill/response-local-guide-rendered-at-declaration ()
+  (let* ((app (clime-app local-guide :json-mode t
+                (clime-group custom
+                  (clime-output-format raw ("--raw")
+                    :finalize (lambda (&rest _) nil)
+                    :response-contract clime-skill-test--response-contract)
+                  (clime-command one (clime-handler (_) nil))
+                  (clime-command two (clime-handler (_) nil)))))
+         (manifest (clime-skill-manifest app))
+         (text (clime-skill-render manifest)))
+    (should (= 1 (length (plist-get (clime-skill-test--node manifest "custom")
+                                    :output-contracts))))
+    (should-not (plist-get (clime-skill-test--node manifest "custom" "one")
+                          :output-contracts))
+    (with-temp-buffer
+      (insert text)
+      (should (= 2 (how-many "Output contracts" (point-min) (point-max))))
+      (should (= 1 (how-many "Application payload" (point-min) (point-max))))
+      (should (= 1 (how-many "Check ok before reading data" (point-min) (point-max)))))))
+
 (provide 'clime-skill-tests)
 ;;; clime-skill-tests.el ends here

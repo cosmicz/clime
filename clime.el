@@ -6,7 +6,7 @@
 ;; URL: https://github.com/cosmicz/clime
 ;; Keywords: tools, processes
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 0.9.0
+;; Version: 0.10.0
 
 ;; This file is not part of GNU Emacs.
 
@@ -42,7 +42,7 @@
 (require 'clime-dispatch)
 (require 'clime-contract)
 
-(defconst clime-version "0.9.0"
+(defconst clime-version "0.10.0"
   "The clime package version string.")
 
 (defconst clime--modules
@@ -52,8 +52,9 @@
   "Clime modules in dependency order.")
 
 (defconst clime--optional-modules
-  '(clime-invoke clime-skill clime-make clime-serve clime-data clime-pipe
-                 clime-spool clime-mcp clime-telemetry)
+  '(clime-invoke clime-skill clime-batch-hygiene clime-make clime-serve
+                 clime-data clime-pipe clime-spool clime-mcp clime-telemetry
+                 clime-install-manifest)
   "Optional clime modules, reloaded only if already loaded.")
 
 ;;;###autoload

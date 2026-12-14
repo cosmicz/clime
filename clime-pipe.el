@@ -18,6 +18,10 @@
 ;; by its inert, bounded parser, never by `read', and responses are
 ;; encoded by its printer under `clime-pipe-frame-limits'.
 
+;; Undeclared top-level input names yield status 400 after route and adapter
+;; policy checks.  For extensible data, declare a payload parameter and put
+;; dynamic keys inside its value.  Shared admission does not alter decoding.
+
 ;;; Code:
 
 (require 'cl-lib)
@@ -177,6 +181,7 @@ rejection that is still one invocation with one event."
         (clime-pipe--reject app conversion-error)
       (clime-dispatch-run-request
        app request default-format
+       :input-preparer #'clime-dispatch--wire-input-plan
        :policy-rejector #'clime-pipe--policy-rejection))))
 
 (defun clime-pipe-dispatch-frame (app frame &optional default-format)

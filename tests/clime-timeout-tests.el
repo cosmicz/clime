@@ -462,12 +462,13 @@ Return status, separate streams and elapsed time; fail on harness timeout."
            (root (plist-get ctx :root))
            (body (clime-test-install--text file)))
       (clime-test-install--write
-       file (replace-regexp-in-string "# clime-sh!:v3" "# clime-sh!:v2" body t t))
-      (should (= 2 (clime-make--shebang-file-version file)))
+       file (replace-regexp-in-string "# clime-sh!:v5" "# clime-sh!:v4" body t t))
+      ;; A genuinely older tag, so the rewrite below is an upgrade.
+      (should (= 4 (clime-make--shebang-file-version file)))
       (clime-make--write-shebang file '("CLIME_MAIN_APP=timeout-fixture")
                                  (format " -L %S -L %S" root "/tmp/second") t)
       (should (clime-make--clime-shebang-p file))
-      (should (= 3 (clime-make--shebang-file-version file)))
+      (should (= 5 (clime-make--shebang-file-version file)))
       (should (eq 'timeout-fixture (clime-make--parse-shebang-main-app file)))
       (should (equal (list root "/tmp/second") (clime-make--parse-shebang-loadpaths file)))
       (let ((line (clime-make--shebang-line2 file)))
@@ -508,11 +509,59 @@ Return status, separate streams and elapsed time; fail on harness timeout."
         (should (= 0 (plist-get result :status)))
         (should (equal (list "" locale) (clime-test-timeout--read record)))))))
 
-(defun clime-test-timeout--live-p (pid)
-  "Return non-nil if PID names a live, non-zombie fixture process."
+(defun clime-test-timeout--live-attributes (pid)
+  "Return PID's process attributes when they show a live, non-zombie process.
+One `process-attributes' read decides, and that read is the value, so a
+report shows exactly what was judged live."
   (when (and (integerp pid) (> pid 1))
     (let ((attributes (process-attributes pid)))
-      (and attributes (not (equal "Z" (cdr (assq 'state attributes))))))))
+      (and attributes (not (equal "Z" (cdr (assq 'state attributes)))) attributes))))
+
+(defun clime-test-timeout--live-p (pid)
+  "Return non-nil if PID names a live, non-zombie fixture process."
+  (and (clime-test-timeout--live-attributes pid) t))
+
+(defun clime-test-timeout--reap (pids seconds)
+  "SIGKILL owned PIDS until none reads live, waiting at most SECONDS.
+Each pass reads every PID once and signals each one it reads live, so a
+single not-live read can neither skip a later signal nor end the wait: the
+wait ends only after two consecutive passes, one poll apart, read none
+live, or when SECONDS have passed.  The clock is read again after each
+pass's reads and signals, so no poll starts after the deadline.  Signal
+results and errors are recorded, never raised.  Return a plist:
+:survivors ((PID . ATTRIBUTES) ...) from a final read, :elapsed seconds
+through that read, :iterations passes and :signals ((PID . RESULT) ...)
+in order, where RESULT is `signal-process's value or (error CONDITION)."
+  (let* ((start (float-time)) (deadline (+ start seconds))
+         (iterations 0) (quiet 0) signals)
+    (while (and (< quiet 2) (< (float-time) deadline))
+      (setq iterations (1+ iterations))
+      (let ((live (cl-remove-if-not #'clime-test-timeout--live-attributes pids)))
+        (dolist (pid live)
+          (push (cons pid (condition-case err (signal-process pid 'SIGKILL)
+                            (error (list 'error err))))
+                signals))
+        (setq quiet (if live 0 (1+ quiet))))
+      (when (and (< quiet 2) (< (float-time) deadline))
+        (accept-process-output nil 0.05)))
+    (let ((survivors (delq nil (mapcar (lambda (pid)
+                                         (let ((attributes (clime-test-timeout--live-attributes pid)))
+                                           (and attributes (cons pid attributes))))
+                                       pids))))
+      (list :elapsed (- (float-time) start) :iterations iterations
+            :signals (nreverse signals) :survivors survivors))))
+
+(defun clime-test-timeout--cleanup-verdict (label cleanup body-completed)
+  "Log CLEANUP, the `clime-test-timeout--reap' record for leg LABEL.
+When it has survivors, fail with the whole record if BODY-COMPLETED;
+otherwise return nil, so a body failure already escaping stays the one
+ERT reports."
+  (message "Cleanup %s: %S" label cleanup)
+  (when (plist-get cleanup :survivors)
+    (if body-completed
+        (ert-fail (list "Owned fixture processes survived cleanup" label cleanup))
+      (message "Cleanup %s survivors follow a body failure, which stands" label)
+      nil)))
 
 (ert-deftest clime-test-timeout/term-lifecycle-is-self-observed-abort ()
   "Expiry has existing child observations, never an invented parent event."
@@ -528,30 +577,210 @@ Return status, separate streams and elapsed time; fail on harness timeout."
       (should (equal '("started" "aborted") (mapcar (lambda (event) (alist-get 'phase event)) events)))
       (should (equal '("self" "self") (mapcar (lambda (event) (alist-get 'observer event)) events))))))
 
+(defconst clime-test-timeout--pid-wait
+  '(lambda (file seconds)
+     "Return the positive PID published in FILE within SECONDS, else nil.
+Only a complete record, digits and a final newline, counts as published."
+     (let ((end (+ (float-time) seconds)) pid)
+       (while (and (not pid) (< (float-time) end))
+         (when (file-exists-p file)
+           (let ((text (with-temp-buffer
+                         (insert-file-contents file)
+                         (buffer-string))))
+             (when (string-match "\\`\\([1-9][0-9]*\\)\n\\'" text)
+               (setq pid (string-to-number (match-string 1 text))))))
+         (unless pid (sleep-for 0.01)))
+       pid))
+  "Bounded reader for a PID file a shell child publishes.
+Redirection creates the file before the PID is written, so existence alone
+is not publication.")
+
 (defconst clime-test-timeout--topology-source
   (concat
-   "(let* ((pipe (make-process :name \"owned-pipe\" :noquery t\n"
+   "(let* ((wait-pid " (prin1-to-string clime-test-timeout--pid-wait) ")\n"
+   " (pipe (make-process :name \"owned-pipe\" :noquery t\n"
    " :connection-type 'pipe :command '(\"/bin/sleep\" \"30\")))\n"
    " (cp-file (getenv \"TIMEOUT_CP_PID\")))\n"
    " (call-process \"/bin/sh\" nil 0 nil \"-c\"\n"
-   "  \"printf '%s\\n' $$ > \\\"$TIMEOUT_CP_PID\\\"; exec /bin/sleep 30\")\n"
-   " (let ((end (+ (float-time) 1)))\n"
-   "  (while (and (not (file-exists-p cp-file)) (< (float-time) end)) (sleep-for 0.01)))\n"
-   " (let ((cp (with-temp-buffer (insert-file-contents cp-file) (string-to-number (buffer-string)))))\n"
+   "  \"printf '%s\\n' $$ > \\\"$TIMEOUT_CP_PID.tmp\\\" && /bin/mv \\\"$TIMEOUT_CP_PID.tmp\\\" \\\"$TIMEOUT_CP_PID\\\"; exec /bin/sleep 30\")\n"
+   " (let ((cp (funcall wait-pid cp-file 1)))\n"
    "  (with-temp-file (getenv \"TIMEOUT_TOPOLOGY\")\n"
    "   (prin1 (list (emacs-pid) (process-id pipe) cp\n"
    "    (alist-get 'pgrp (process-attributes (emacs-pid)))\n"
    "    (alist-get 'pgrp (process-attributes (process-id pipe)))\n"
-   "    (alist-get 'pgrp (process-attributes cp))) (current-buffer))))\n"
+   "    (and cp (alist-get 'pgrp (process-attributes cp)))) (current-buffer))))\n"
    " (when (getenv \"TIMEOUT_BLOCK_SHUTDOWN\")\n"
    "  (add-hook 'kill-emacs-hook (lambda () (while t (sleep-for 1)))))\n"
    " (sleep-for 30))\n")
-  "Real Emacs fixture with independently grouped pipe and destination-0 children.")
+  "Real Emacs fixture with independently grouped pipe and destination-0 children.
+An unpublished destination-0 PID is recorded as nil, never as a PID.")
+
+(ert-deftest clime-test-timeout/topology-pid-wait-requires-complete-publication ()
+  "The fixture's PID reader never reads a created-but-unwritten file as a PID.
+Empty, unterminated and zero records stay unpublished until the bound; a
+record completed while waiting is read."
+  (clime-test-with-temp-dir
+    (let ((file (expand-file-name "cp-pid" default-directory))
+          (wait-pid clime-test-timeout--pid-wait))
+      (should-not (funcall wait-pid file 0.05))
+      (dolist (partial '("" "123" "0\n" "12x\n"))
+        (with-temp-file file (insert partial))
+        (should-not (funcall wait-pid file 0.05)))
+      (with-temp-file file (insert ""))
+      (run-at-time 0.05 nil (lambda () (with-temp-file file (insert "4321\n"))))
+      (should (equal 4321 (funcall wait-pid file 2))))))
+
+(defmacro clime-test-timeout--with-process-script (reads signals result &rest body)
+  "Run BODY with `process-attributes' and `signal-process' scripted.
+READS is an alist (PID . ATTRIBUTES-LIST): each read of PID pops the next
+attributes, and the last entry repeats; an entry that is a function is
+called, so a read can take time, and its value is read.  Only the alist
+and each PID's entry list are copied, since popping changes them; entries
+stay as given, so a function keeps its identity and shares its state with
+the caller.  SIGNALS is a variable bound to the list of (PID . SIGNAL)
+calls, in order.  A call returns 0, or, when RESULT evaluates to a
+function, that function's value for the PID."
+  (declare (indent 3))
+  (let ((script (make-symbol "script")) (result-fn (make-symbol "result")))
+    `(let ((,script (mapcar #'copy-sequence ,reads)) (,result-fn ,result) (,signals nil))
+       (cl-letf (((symbol-function 'process-attributes)
+                  (lambda (pid)
+                    (let* ((cell (assq pid ,script)) (entry (cadr cell)))
+                      (when (cddr cell) (setcdr cell (cddr cell)))
+                      (if (functionp entry) (funcall entry) entry))))
+                 ((symbol-function 'signal-process)
+                  (lambda (pid signal &rest _)
+                    (setq ,signals (append ,signals (list (cons pid signal))))
+                    (if ,result-fn (funcall ,result-fn pid) 0))))
+         ,@body))))
+
+(ert-deftest clime-test-timeout/process-script-calls-function-reads-as-given ()
+  "A function read runs as given, sharing the caller's state, not as a copy.
+The read is a list-backed function, as interpreted closures were before
+Emacs 30; it must change the caller's cell, as a read advancing a virtual
+clock does."
+  (let* ((clock (list 0.0))
+         (live '((state . "S") (comm . "sleep")))
+         (read `(lambda () (setcar ',clock 1.01) ',live)))
+    (should (functionp read))
+    (clime-test-timeout--with-process-script `((4242 ,read)) signals nil
+      (should (equal live (process-attributes 4242)))
+      (should (= 1.01 (car clock)))
+      (should-not signals))))
+
+(defmacro clime-test-timeout--with-virtual-clock (clock waits &rest body)
+  "Run BODY with `float-time' reading CLOCK, a variable bound to 0.0.
+`accept-process-output' does not wait: it appends its timeout to WAITS, a
+variable bound to nil, and advances CLOCK by that timeout."
+  (declare (indent 2))
+  `(let ((,clock 0.0) (,waits nil))
+     (cl-letf (((symbol-function 'float-time) (lambda (&rest _) ,clock))
+               ((symbol-function 'accept-process-output)
+                (lambda (&optional _process seconds &rest _)
+                  (setq ,waits (append ,waits (list seconds))
+                        ,clock (+ ,clock (or seconds 0)))
+                  nil)))
+       ,@body)))
+
+(ert-deftest clime-test-timeout/reap-never-polls-after-the-deadline ()
+  "A read or signal that ends past the deadline is followed by no poll.
+The clock is read again after each pass's reads and signals, so the wait
+cannot outlast its budget by a poll started after expiry."
+  (let ((live '((state . "S") (comm . "sleep"))))
+    (clime-test-timeout--with-virtual-clock clock waits
+      (clime-test-timeout--with-process-script
+          `((4242 ,(lambda () (setq clock 1.01) live))) signals nil
+        (let ((cleanup (clime-test-timeout--reap '(4242) 1)))
+          (should (equal '((4242 . SIGKILL)) signals))
+          (should-not waits)
+          (should (= 1 (plist-get cleanup :iterations)))
+          (should (= 1.01 (plist-get cleanup :elapsed))))))
+    (clime-test-timeout--with-virtual-clock clock waits
+      (clime-test-timeout--with-process-script
+          `((4242 ,live)) signals (lambda (_pid) (setq clock 1.01) 0)
+        (let ((cleanup (clime-test-timeout--reap '(4242) 1)))
+          (should (equal '((4242 . 0)) (plist-get cleanup :signals)))
+          (should-not waits)
+          (should (= 1 (plist-get cleanup :iterations))))))))
+
+(ert-deftest clime-test-timeout/reap-elapsed-includes-the-final-survivor-read ()
+  "The recorded elapsed time ends after the final read that names survivors."
+  (let ((live '((state . "S") (comm . "sleep"))))
+    (clime-test-timeout--with-virtual-clock clock waits
+      (clime-test-timeout--with-process-script
+          `((4242 nil nil ,(lambda () (setq clock (+ clock 0.4)) live))) signals nil
+        (let ((cleanup (clime-test-timeout--reap '(4242) 1)))
+          (should (equal '(0.05) waits))
+          (should (= 2 (plist-get cleanup :iterations)))
+          (should (equal `((4242 . ,live)) (plist-get cleanup :survivors)))
+          (should (< (abs (- 0.45 (plist-get cleanup :elapsed))) 1e-9)))))))
+
+(ert-deftest clime-test-timeout/reap-rechecks-after-a-false-not-live-read ()
+  "One not-live read neither ends the wait nor skips a later signal.
+The PID reads live, not live, live again, then gone: it is signalled each
+time it reads live, and the wait ends only after two not-live passes."
+  (let ((live '((state . "S") (comm . "sleep"))))
+    (clime-test-timeout--with-process-script
+        `((4242 ,live nil ,live nil)) signals nil
+      (let ((cleanup (clime-test-timeout--reap '(4242) 1)))
+        (should (equal '((4242 . SIGKILL) (4242 . SIGKILL)) signals))
+        (should (equal '((4242 . 0) (4242 . 0)) (plist-get cleanup :signals)))
+        (should (= 5 (plist-get cleanup :iterations)))
+        (should-not (plist-get cleanup :survivors))
+        (should (< (plist-get cleanup :elapsed) 1))))))
+
+(ert-deftest clime-test-timeout/reap-reports-survivors-with-attributes-and-signals ()
+  "A PID still live at the bound is reported with its last read and signals.
+A failed signal's return value and a signal error are both recorded, and
+neither escapes the cleanup."
+  (let ((live '((state . "R") (comm . "sleep") (ppid . 1))))
+    (clime-test-timeout--with-process-script
+        `((4242 ,live) (4343 ,live)) signals
+        (lambda (pid) (if (= pid 4343) (error "Injected signal failure") -1))
+      (let* ((start (float-time))
+             (cleanup (clime-test-timeout--reap '(4242 4343 nil) 0.2))
+             (signals-4343 (cl-remove-if-not (lambda (s) (eql 4343 (car s)))
+                                             (plist-get cleanup :signals))))
+        (should (equal `((4242 . ,live) (4343 . ,live)) (plist-get cleanup :survivors)))
+        (should (cl-every (lambda (s) (equal s '(4242 . -1)))
+                          (cl-remove-if-not (lambda (s) (eql 4242 (car s)))
+                                            (plist-get cleanup :signals))))
+        (should signals-4343)
+        (should (cl-every (lambda (s) (equal (cdr s) '(error (error "Injected signal failure"))))
+                          signals-4343))
+        (should (> (plist-get cleanup :iterations) 1))
+        (should (<= 0.2 (plist-get cleanup :elapsed)))
+        (should (< (- (float-time) start) 1))))))
+
+(ert-deftest clime-test-timeout/reap-leaves-zombies-and-absent-pids-unsignalled ()
+  "A zombie or absent PID is not live: never signalled, never a survivor."
+  (clime-test-timeout--with-process-script
+      '((4242 ((state . "Z") (comm . "sleep"))) (4343 nil)) signals nil
+    (let ((cleanup (clime-test-timeout--reap '(4242 4343) 1)))
+      (should-not signals)
+      (should-not (plist-get cleanup :survivors))
+      (should (= 2 (plist-get cleanup :iterations))))))
+
+(ert-deftest clime-test-timeout/cleanup-verdict-keeps-the-primary-failure ()
+  "Survivors fail the test after a completed body, with the cleanup record.
+After a body that escaped, the record is logged and the verdict returns, so
+the body's own failure is the one ERT reports."
+  (let ((cleanup (list :elapsed 1.0 :iterations 20 :signals '((4242 . 0))
+                       :survivors '((4242 (state . "S"))))))
+    (let ((err (should-error (clime-test-timeout--cleanup-verdict "KILL" cleanup t)
+                             :type 'ert-test-failed)))
+      (should (equal (list "Owned fixture processes survived cleanup" "KILL" cleanup)
+                     (cadr err))))
+    (should-not (clime-test-timeout--cleanup-verdict "KILL" cleanup nil))
+    (should-not (clime-test-timeout--cleanup-verdict
+                 "TERM" (plist-put (copy-sequence cleanup) :survivors nil) t))))
 
 (ert-deftest clime-test-timeout/real-emacs-subprocess-topology ()
   "Record pipe and destination-0 children under real TERM and KILL expiry.
 The children have separate groups; the harness reaps survivors explicitly.
-These observations prevent claiming timeout provides descendant reaping."
+These observations prevent claiming timeout provides descendant reaping.
+An owned process surviving the 1 s cleanup fails the test with its record,
+unless the body already failed, whose failure then stands."
   (dolist (kill '(nil t))
     (clime-test-timeout-with-fixture ctx "gtimeout"
       (setq ctx (plist-put ctx :nonleader t))
@@ -561,7 +790,7 @@ These observations prevent claiming timeout provides descendant reaping."
              (app (plist-get ctx :app))
              (sentinel (make-process :name "timeout-unrelated" :command '("/bin/sleep" "30")
                                       :noquery t :connection-type 'pipe))
-             observed)
+             observed body-completed)
         (unwind-protect
             (progn
               (clime-test-install--write app clime-test-timeout--topology-source)
@@ -575,6 +804,10 @@ These observations prevent claiming timeout provides descendant reaping."
                 (should (= (if kill 137 124) (plist-get result :status)))
                 (should (< (plist-get result :elapsed) 9))
                 (should (= 6 (length observed)))
+                ;; Every PID and group is a published positive integer; an
+                ;; unknown member is a failed witness, not a comparison.
+                (should (cl-every (lambda (value) (and (integerp value) (> value 1)))
+                                  observed))
                 (should-not (clime-test-timeout--live-p (car observed)))
                 (should (= (nth 1 observed) (nth 4 observed)))
                 (should (= (nth 2 observed) (nth 5 observed)))
@@ -594,18 +827,14 @@ These observations prevent claiming timeout provides descendant reaping."
                   ;; group and Emacs's async process cleanup on this topology.
                   (should (nth 1 survival))
                   (when kill (should (nth 0 survival)))
-                  (should (process-live-p sentinel)))))
+                  (should (process-live-p sentinel))))
+              (setq body-completed t))
           (unwind-protect
               (when (file-exists-p topology)
-                (let ((owned (cl-subseq (clime-test-timeout--read topology) 0 3)))
-                  (dolist (pid owned)
-                    (when (clime-test-timeout--live-p pid)
-                      (ignore-errors (signal-process pid 'SIGKILL))))
-                  (let ((deadline (+ (float-time) 1)))
-                    (while (and (cl-some #'clime-test-timeout--live-p owned)
-                                (< (float-time) deadline))
-                      (accept-process-output nil 0.05)))
-                  (dolist (pid owned) (should-not (clime-test-timeout--live-p pid)))))
+                (clime-test-timeout--cleanup-verdict
+                 (if kill "KILL" "TERM")
+                 (clime-test-timeout--reap (cl-subseq (clime-test-timeout--read topology) 0 3) 1)
+                 body-completed))
             (when (process-live-p sentinel) (delete-process sentinel))))))))
 
 (ert-deftest clime-test-timeout/installed-launcher-uses-identical-enforcer ()
@@ -623,7 +852,7 @@ These observations prevent claiming timeout provides descendant reaping."
       (should (string-prefix-p (concat "\":\"; " (clime-make--timeout-shell nil)) line))
       (should (equal (clime-make--timeout-shell nil)
                      (substring source-line (length "\":\"; ")
-                                (string-search "CLIME_ARGV0=" source-line))))
+                                (string-search "trap '' PIPE; " source-line))))
       (make-symbolic-link (clime-test-timeout--gnu-tool) (expand-file-name "gtimeout" bin))
       ;; Resolve-enabled installed headers need realpath and dirname on PATH.
       (dolist (program '("realpath" "dirname"))

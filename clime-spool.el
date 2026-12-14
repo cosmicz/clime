@@ -19,6 +19,10 @@
 ;; files are decoded by its inert, bounded parser, never by `read', and
 ;; written by its printer under `clime-spool-frame-limits'.
 
+;; Undeclared top-level input names yield status 400 after route and adapter
+;; policy checks.  For extensible data, declare a payload parameter and put
+;; dynamic keys inside its value.  Shared admission does not alter decoding.
+
 ;;; Code:
 
 (require 'cl-lib)
@@ -213,6 +217,7 @@ A missing or wrong CAPABILITY is one rejected invocation before routing."
       (clime-spool--reject app refusal)
     (clime-dispatch-run-request
      app request default-format
+     :input-preparer #'clime-dispatch--wire-input-plan
      :policy-rejector #'clime-spool--policy-rejection)))
 
 (defun clime-spool-dispatch-frame (app frame &optional default-format capability)

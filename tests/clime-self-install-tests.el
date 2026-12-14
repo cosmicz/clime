@@ -21,7 +21,8 @@
     "clime-dotenv.el" "clime-run.el" "clime-dispatch.el" "clime-contract.el"
     "clime-invoke.el" "clime-serve.el" "clime-skill.el" "clime-data.el"
     "clime-pipe.el" "clime-spool.el" "clime-mcp.el" "clime-telemetry.el"
-    "clime.el" "clime-make.el" "lib/web-server/web-server.el"
+    "clime-install-manifest.el"
+    "clime.el" "clime-batch-hygiene.el" "clime-make.el" "lib/web-server/web-server.el"
     "lib/web-server/web-server-status-codes.el")
   "Exact shipped source closure, independent of Make's MODULES declaration.")
 

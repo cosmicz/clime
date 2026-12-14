@@ -3,7 +3,7 @@ EMACS ?= emacs
 BATCH = $(EMACS) --batch -Q -L . -L ./lib/web-server -L ./tests
 CLIME_MAKE = $(BATCH) -l clime-make-main.el --
 
-.PHONY: all compile lint test test-all test-full tests dist bins readme clean clean-elc help submodules
+.PHONY: all compile lint test test-all test-full test-futur-leg tests dist bins readme clean clean-elc help submodules
 
 all: compile
 
@@ -74,12 +74,25 @@ test-full: bin/clime-make bin/clime bin/greeter bin/pkm clean-elc submodules
 # Compatibility spelling for the historical build-then-exhaustive target.
 test-all: test-full
 
+# The C10 Futur leg of top-level dispatch on the reviewed
+# futur.el.  The test verifies its digest and starts its own fresh Emacs on
+# Futur's timer backend; here a missing file fails instead of skipping.  CI
+# supplies the file via .github/scripts/provide-futur.sh.
+test-futur-leg: clean-elc submodules
+	@test -n "$$CLIME_TEST_FUTUR_FILE" && test -f "$$CLIME_TEST_FUTUR_FILE" || \
+		{ echo "test-futur-leg: set CLIME_TEST_FUTUR_FILE to the reviewed futur.el" >&2; exit 2; }
+	@CLIME_TEST_FUTUR_REQUIRED=1 $(BATCH) -l ./tests/clime-tests-preflight.el \
+		--eval '(clime-test-preflight-project)' \
+		-l ./tests/clime-tests-runner.el \
+		--eval '(clime-run-tests-batch "^clime-test-serve/tl-futur-")' \
+		< /dev/null
+
 DIST_DIR ?= dist
 DIST_SRCS = clime-settings.el clime-core.el clime-param-type.el clime-parse.el \
 	clime-config.el clime-dsl.el clime-help.el clime-output.el \
 	clime-dotenv.el clime-run.el clime-dispatch.el \
 	clime-contract.el clime-invoke.el clime-serve.el clime-skill.el clime-data.el clime-pipe.el \
-	clime-mcp.el clime-telemetry.el clime.el clime-make.el
+	clime-mcp.el clime-telemetry.el clime.el clime-batch-hygiene.el clime-make.el
 
 dist:
 	@$(CLIME_MAKE) bundle -o $(DIST_DIR)/clime.el \
@@ -137,6 +150,7 @@ help:
 	@echo "  test      - Run the named representative (SEL= to focus, VERBOSE=1 for messages)"
 	@echo "  test-full - Build required executables then run the exhaustive test inventory"
 	@echo "  test-all  - Alias for test-full (historical build-then-exhaustive target)"
+	@echo "  test-futur-leg - Top-level dispatch Futur leg (CLIME_TEST_FUTUR_FILE=reviewed futur.el)"
 	@echo "  tests     - Alias for 'test'"
 	@echo "  dist      - Build single-file dist/clime.el bundle"
 	@echo "  bins      - Build all local executables in bin/ (gitignored)"
@@ -161,8 +175,10 @@ ENTRY := clime-make.el
 FEATURE := clime-make
 ENTRY_FUNCTION := clime-make-main
 # DIST_SRCS is explicit.  Spool is also shipped for generated source apps;
-# vendored load roots alone do not copy their dependency files.
-MODULES := $(DIST_SRCS) clime-spool.el \
+# vendored load roots alone do not copy their dependency files.  The resource
+# manifest reader is a standalone library that consumers load from an owned
+# runtime by its own feature, so it ships here but stays out of the bundle.
+MODULES := $(DIST_SRCS) clime-spool.el clime-install-manifest.el \
 	lib/web-server/web-server.el lib/web-server/web-server-status-codes.el
 LIB_DIRS := lib/web-server
 RESOURCES := LICENSE lib/web-server/COPYING

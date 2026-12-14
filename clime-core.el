@@ -661,8 +661,9 @@ strings without text properties, non-callable symbols and bool-vectors.
 Everything else is rejected: callables, records (`read' can forge any
 struct, including clime's own), char-tables, propertized strings, live
 objects such as buffers and markers, and containers reached twice
-\(shared or circular structure).  The walk is iterative, so neither
-list length nor nesting depth is bounded by `max-lisp-eval-depth'."
+\(shared or circular structure), except childless empty plain vectors.
+The walk is iterative, so neither list length nor nesting depth is bounded
+by `max-lisp-eval-depth'."
   (let ((seen (make-hash-table :test #'eq))
         (stack (list value))
         (reason nil))
@@ -675,6 +676,7 @@ list length nor nesting depth is bounded by `max-lisp-eval-depth'."
           (when (object-intervals item)
             (setq reason "propertized string")))
          ((recordp item) (setq reason "record"))
+         ((and (vectorp item) (zerop (length item))))
          ((or (consp item) (vectorp item) (hash-table-p item))
           (cond
            ((gethash item seen)
@@ -1156,7 +1158,34 @@ per-format finalize and streaming behavior."
   (finalize nil :type (or function null) :documentation "Envelope function: (items retval errors [result]) → data | nil.  Nil selects the default ok/data/error envelope.")
   (streaming nil :type boolean :documentation "When non-nil, `clime-out' emits immediately (no accumulator).")
   (encoder nil :type (or function null) :documentation "Encoder function: data → string.")
+  (response-contract nil :documentation "Optional static documentation plist: :summary, :success-example, :failure-example.  Does not change output behavior.")
   (error-handler nil :type (or function null) :documentation "Error handler: (msg) → side effect.  Called by `clime-out-error'."))
+
+(defun clime--default-output-encode (data)
+  "Encode DATA as one newline-terminated JSON value."
+  (concat (json-encode data) "\n"))
+
+(defun clime-output-validate-response-contract (contract)
+  "Validate bounded static response CONTRACT, returning it unchanged.
+Nil means unspecified.  Other values must contain exactly three strings:
+:summary (512 UTF-8 bytes), :success-example and :failure-example (384
+bytes each).  Each field must be one line; examples cannot use backticks."
+  (when contract
+    (unless (and (proper-list-p contract) (= (length contract) 6))
+      (error "Response contract must contain exactly three string fields"))
+    (let (seen)
+      (cl-loop for (key value) on contract by #'cddr do
+               (unless (and (memq key '(:summary :success-example :failure-example))
+                            (not (memq key seen)) (stringp value)
+                            (not (string-blank-p value))
+                            (not (string-match-p "[\n\r\u0085\u2028\u2029]" value))
+                            (or (eq key :summary)
+                                (not (string-match-p "`" value)))
+                            (<= (string-bytes (encode-coding-string value 'utf-8))
+                                (if (eq key :summary) 512 384)))
+                 (error "Invalid or oversized response contract field: %S" key))
+               (push key seen))))
+  contract)
 
 (defun clime--default-output-error (msg)
   "Emit MSG through the default immediate JSON error callback.
@@ -1175,10 +1204,10 @@ ARGS is a plist of slot values."
   (unless (plist-member args :category)
     (setq args (plist-put args :category "Output")))
   (unless (plist-member args :encoder)
-    (setq args (plist-put args :encoder
-                          (lambda (data) (concat (json-encode data) "\n")))))
+    (setq args (plist-put args :encoder #'clime--default-output-encode)))
   (unless (plist-member args :error-handler)
     (setq args (plist-put args :error-handler #'clime--default-output-error)))
+  (clime-output-validate-response-contract (plist-get args :response-contract))
   (apply #'clime-output-format--create args))
 
 ;;; ─── App ────────────────────────────────────────────────────────────────
@@ -1210,6 +1239,13 @@ Each function receives a single `clime-invocation-event' struct.  A bare
 function is normalized to a one-element list at creation time.  Errors in
 hooks are caught and reported via `message', never propagated.  The finalized
 event is borrowed read-only state shared by hooks in registration order.")
+  (around nil :type (or function null) :documentation "Optional wrapper of one thunk around a CLI run.
+`clime-run' calls it once with a thunk that parses, dispatches and delivers
+the terminal lifecycle and invocation events, so the wrapper's dynamic
+bindings cover all of them and its unwind forms run after the terminal
+event and before `clime-run' returns.  The exit code comes from the thunk,
+not the wrapper's value.  Calling the thunk a second time, or never, signals
+an error; an error the wrapper signals itself propagates.")
   (on-lifecycle nil :type (or function list null) :documentation "Opt-in lifecycle hook(s).
 Each hook receives a safe-to-project start event before surface setup or
 parsing, followed by a terminal event when this process observes completion.
@@ -1307,7 +1343,8 @@ the established completion-hook shape."
   (start-time nil :type (or float null) :documentation "Invocation start time (`float-time').")
   (duration nil :type (or float null) :documentation "Whole-invocation duration in seconds (parse → done).")
   (format nil :documentation "Active `clime-output-format', or nil for text mode.")
-  (result nil :documentation "The canonical `clime-dispatch-response' for this invocation (borrowed, read-only), when one was produced."))
+  (result nil :documentation "The canonical `clime-dispatch-response' for this invocation (borrowed, read-only), when one was produced.")
+  (inhibit-host-log nil :documentation "Non-nil when an `:on-invocation' hook withholds this event from the host invocation journal."))
 
 (defun clime-ctx-get (ctx name)
   "Get the value of param NAME from context CTX."

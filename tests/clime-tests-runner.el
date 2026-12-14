@@ -21,6 +21,11 @@ Configure project-specific settings for clean test execution."
   (setq max-lisp-eval-depth 1000
         print-level 1000
         print-length 1000)
+  ;; Own the state home, so neither tests nor their subprocesses can reach a
+  ;; live host invocation journal under ~/.local/state.
+  (let ((state (file-truename (make-temp-file "clime-test-state-" t))))
+    (setenv "XDG_STATE_HOME" state)
+    (add-hook 'kill-emacs-hook (lambda () (delete-directory state t))))
   (message "clime test environment setup complete."))
 
 ;;; ─── Load Test Files ──────────────────────────────────────────────────
@@ -50,13 +55,21 @@ Configure project-specific settings for clean test execution."
 (require 'clime-config-tests)
 (require 'clime-dotenv-tests)
 (require 'clime-integration-tests)
+(require 'clime-batch-hygiene-tests)
 (require 'clime-install-tests)
+(require 'clime-install-environment-tests)
+(require 'clime-install-active-tests)
+(require 'clime-install-interpreter-tests)
+(require 'clime-install-provenance-tests)
+(require 'clime-install-l8-integration-tests)
 (require 'clime-self-install-tests)
+(require 'clime-install-resource-tests)
 (require 'clime-timeout-tests)
 (require 'clime-dispatch-tests)
 (require 'clime-mcp-tests)
 (require 'clime-contract-tests)
 (require 'clime-telemetry-tests)
+(require 'clime-host-log-tests)
 (require 'clime-data-tests)
 (require 'clime-pipe-tests)
 (require 'clime-spool-tests)

@@ -79,11 +79,110 @@ SURFACE defaults to `serve' for existing adapters."
                       (list (format "No match for path segment: %s" seg)))))))))
     (list :node node :path (nreverse path) :values values)))
 
+(define-error 'clime-dispatch-unknown-parameter
+              "Unknown request parameter" 'clime-usage-error)
+
+(cl-defstruct (clime-dispatch--input-plan
+               (:constructor clime-dispatch--input-plan-create) (:copier nil))
+  "Trusted adapter staging: RAW descriptors, actual TARGET, refusal framing."
+  raw target rejection)
+
+(cl-defstruct (clime-dispatch--admission
+               (:constructor clime-dispatch--admission-create) (:copier nil))
+  "One admission result; INPUTS alone is authoritative for seeding."
+  request inputs rejection)
+
+(defun clime-dispatch--scope-options (node surface)
+  "Collect NODE options through eligible inline owners on SURFACE."
+  (when (clime-node-surface-eligible-p node surface)
+    (append
+     (clime-node-options node)
+     (when (clime-group-p node)
+       (cl-loop for (_ . child) in (clime-group-children node)
+                when (and (clime-group-p child) (clime-node-inline child))
+                append (clime-dispatch--scope-options child surface))))))
+
+(defun clime-dispatch--parameter-index (node &optional surface)
+  "Index NODE's actual declarations on SURFACE, nearest eligible owner first.
+Neither hidden presentation nor request spelling grants declaration authority."
+  (let ((index (make-hash-table :test 'equal))
+        (surface (or surface 'serve)))
+    (dolist (scope (cons node (clime-node-ancestors node)))
+      (when (clime-node-surface-eligible-p scope surface)
+        (dolist (param (append (clime-dispatch--scope-options scope surface)
+                               (clime-node-args scope)))
+          (let ((name (symbol-name (clime-param-name param))))
+            (unless (gethash name index) (puthash name param index))))))
+    index))
+
+(defun clime-dispatch--resolve-inputs (node raw &optional canonical surface)
+  "Resolve RAW against NODE on SURFACE, validating ordered CANONICAL records.
+Wire names are exact strings; canonical names must be the declaration symbol.
+Borrow input values and provenance, and never mutate caller-owned records."
+  (let ((index (clime-dispatch--parameter-index node surface)) inputs)
+    (dolist (input canonical)
+      (let* ((name (clime-dispatch-input-name input))
+             (param (gethash (symbol-name name) index)))
+        (unless (and param (eq name (clime-param-name param)))
+          (signal 'clime-dispatch-unknown-parameter nil))
+        (push input inputs)))
+    (dolist (input raw)
+      (let ((param (gethash (plist-get input :name) index)))
+        (unless param (signal 'clime-dispatch-unknown-parameter nil))
+        (push (clime-make-dispatch-input
+               :name (clime-param-name param) :value (plist-get input :value)
+               :source (plist-get input :source) :metadata (plist-get input :metadata))
+              inputs)))
+    (nreverse inputs)))
+
+(defun clime-dispatch--wire-input-plan (request _format)
+  "Stage wire REQUEST without borrowing its record for publication."
+  (let ((target (copy-sequence request))
+        (raw (mapcar (lambda (input)
+                       (list :name (symbol-name (clime-dispatch-input-name input))
+                             :value (clime-dispatch-input-value input)
+                             :source (clime-dispatch-input-source input)
+                             :metadata (clime-dispatch-input-metadata input)))
+                     (clime-dispatch-request-inputs request))))
+    (setf (clime-dispatch-request-inputs target) nil)
+    (clime-dispatch--input-plan-create :raw raw :target target)))
+
+(defun clime-dispatch--admit-inputs (node request format preparer)
+  "Admit REQUEST at NODE in FORMAT after trusted PREPARER staging.
+Read canonical records from the actual target, but surface from REQUEST.
+Publish only after all names resolve; return the sole seeding authority."
+  (let* ((plan (and preparer (funcall preparer request format)))
+         (target (if plan (clime-dispatch--input-plan-target plan) request))
+         (raw (and plan (clime-dispatch--input-plan-raw plan))))
+    (unless (clime-dispatch-request-p target)
+      (error "clime-dispatch: input preparer requires a request target"))
+    (condition-case nil
+        (let ((inputs (clime-dispatch--resolve-inputs
+                       node raw (clime-dispatch-request-inputs target)
+                       (clime-dispatch-request-surface request))))
+          (when raw (setf (clime-dispatch-request-inputs target) inputs))
+          (clime-dispatch--admission-create :request target :inputs inputs))
+      (clime-dispatch-unknown-parameter
+       (clime-dispatch--admission-create
+        :request target
+        :rejection
+        (or (and plan (clime-dispatch--input-plan-rejection plan))
+            (clime-make-dispatch-response
+             :outcome 'rejected :body "Unknown request parameter\n" :format format
+             :content-type "text/plain; charset=utf-8"
+             :error '(:type clime-dispatch-unknown-parameter :reason unknown-parameter
+                            :message "Unknown request parameter")
+             :adapter-data '(:status 400))))))))
+
 (defun clime-dispatch-seed-inputs (values inputs)
-  "Seed VALUES from accepted dispatch INPUTS."
+  "Seed VALUES from accepted dispatch INPUTS.
+A nil or empty value from a `query' input, the HTTP query or form, is a
+bare flag and seeds t.  Every other source, such as `json-body', seeds its
+value as given, so nil and the empty string stay present."
   (dolist (input inputs)
     (let ((val (clime-dispatch-input-value input)))
-      (when (or (null val) (equal val ""))
+      (when (and (eq (clime-dispatch-input-source input) 'query)
+                 (or (null val) (equal val "")))
         (setq val t))
       (setq values (clime-values-set values
                                      (clime-dispatch-input-name input)
@@ -251,13 +350,37 @@ return; otherwise it is `runtime-error'."
                   :reason (car err)
                   :message message))))
 
+(defun clime-dispatch--route-format (app request default-format default-json-format)
+  "Return (SEGMENTS . ACTIVE-FORMAT) for REQUEST to APP.
+SEGMENTS is the request path without its output-format suffix.  The active
+format is the suffix's, else DEFAULT-FORMAT, else for an `_api' path the
+app's json format or DEFAULT-JSON-FORMAT.  `clime-dispatch-run-request' and
+adapters that must route a request before running it share this."
+  (let* ((suffix-result (clime-dispatch-extract-suffix
+                         (clime-dispatch-request-path request) app))
+         (segments (car suffix-result))
+         (suffix-fmt (cdr suffix-result))
+         ;; `_api' JSON default is kept in the core deliberately: injected
+         ;; introspection nodes dispatch through this same route runner,
+         ;; while injection itself stays adapter-owned.
+         (api-fmt (when (and (null default-format)
+                             (equal (car segments) "_api"))
+                    (or (cl-find 'json (clime-app-output-formats app)
+                                 :key #'clime-output-format-name)
+                        default-json-format
+                        clime-dispatch--default-json-format))))
+    (cons segments (or suffix-fmt default-format api-fmt))))
+
 (cl-defun clime-dispatch-run-request
     (app request &optional default-format
-         &key policy-rejector default-json-format)
+         &key policy-rejector default-json-format input-preparer)
   "Dispatch normalized REQUEST to APP and return the canonical result.
 DEFAULT-FORMAT is used when no path suffix overrides the output format.
 POLICY-REJECTOR, when non-nil, is called with NODE, REQUEST, active
 format, and start time.  It must return nil or a `clime-dispatch-response'.
+INPUT-PREPARER is for trusted adapters only.  It returns a private staging
+plan or nil.  Admission is unconditional, with or without this hook; it is
+not an exemption hook and cannot grant names outside the resolved scope.
 The lifecycle opened here is closed by exactly one terminal event."
   (let ((abort-finalizer nil)
         (clime-run--lifecycle-terminal-delivered nil)
@@ -273,19 +396,10 @@ The lifecycle opened here is closed by exactly one terminal event."
                                     app (clime-dispatch-request-surface request)
                                     start-time)))
                (raw-segments (clime-dispatch-request-path request))
-               (suffix-result (clime-dispatch-extract-suffix raw-segments app))
-               (segments (car suffix-result))
-               (suffix-fmt (cdr suffix-result))
-               ;; `_api' JSON default is kept in the core deliberately: injected
-               ;; introspection nodes dispatch through this same route runner,
-               ;; while injection itself stays adapter-owned.
-               (api-fmt (when (and (null default-format)
-                                   (equal (car segments) "_api"))
-                          (or (cl-find 'json (clime-app-output-formats app)
-                                       :key #'clime-output-format-name)
-                              default-json-format
-                              clime-dispatch--default-json-format)))
-               (active-fmt (or suffix-fmt default-format api-fmt))
+               (route (clime-dispatch--route-format
+                       app request default-format default-json-format))
+               (segments (car route))
+               (active-fmt (cdr route))
                (finalize
                 (lambda (response &optional event event-path)
                   (clime-dispatch--finalize-invocation
@@ -314,28 +428,34 @@ The lifecycle opened here is closed by exactly one terminal event."
                           (error "clime-dispatch-run-request: policy hook returned %S"
                                  rejection))
                         (funcall finalize rejection nil raw-segments))
-                    (setq values (clime-dispatch-seed-inputs
-                                  values (clime-dispatch-request-inputs request)))
-                    (let* ((invocation-event nil)
-                           (result
-                            (let ((clime-out--active-format
-                                   (or active-fmt clime-out--active-format))
-                                  (clime--invocation-surface
-                                   (clime-dispatch-request-surface request))
-                                  (clime-run--invocation-event-finalizer
-                                   (lambda (_event-app event)
-                                     (setq invocation-event event))))
-                              (clime-run-result-from-values
-                               app node path values request))))
-                      (setf (clime-dispatch-response-format result) active-fmt
-                            (clime-dispatch-response-content-type result)
-                            (clime-dispatch-content-type-for-format active-fmt))
-                      (funcall finalize result
-                               (or invocation-event clime-run--active-invocation-event)
-                               (if (memq (clime-dispatch-response-outcome result)
-                                         '(not-found rejected))
-                                   segments
-                                 path))))))
+                    (let* ((admission (clime-dispatch--admit-inputs
+                                       node request active-fmt input-preparer))
+                           (refusal (clime-dispatch--admission-rejection admission)))
+                      (if refusal
+                          (funcall finalize refusal nil raw-segments)
+                        (setq request (clime-dispatch--admission-request admission)
+                              values (clime-dispatch-seed-inputs
+                                      values (clime-dispatch--admission-inputs admission)))
+                        (let* ((invocation-event nil)
+                               (result
+                                (let ((clime-out--active-format
+                                       (or active-fmt clime-out--active-format))
+                                      (clime--invocation-surface
+                                       (clime-dispatch-request-surface request))
+                                      (clime-run--invocation-event-finalizer
+                                       (lambda (_event-app event)
+                                         (setq invocation-event event))))
+                                  (clime-run-result-from-values
+                                   app node path values request))))
+                          (setf (clime-dispatch-response-format result) active-fmt
+                                (clime-dispatch-response-content-type result)
+                                (clime-dispatch-content-type-for-format active-fmt))
+                          (funcall finalize result
+                                   (or invocation-event clime-run--active-invocation-event)
+                                   (if (memq (clime-dispatch-response-outcome result)
+                                             '(not-found rejected))
+                                       segments
+                                     path))))))))
             (clime-dispatch-not-found
              (funcall finalize
                       (clime-dispatch--not-found-response segments active-fmt (cadr err))

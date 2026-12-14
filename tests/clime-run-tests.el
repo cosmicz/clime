@@ -1614,5 +1614,398 @@ descendant command at runtime."
       (should (string-match-p "hi" clime-test--run-output))
       (should-not (string-match-p "WRAP" clime-test--run-output)))))
 
+;;; ─── :around and the exit-code override (R2) ──────────────────────────
+
+(defvar clime-test--around-log nil
+  "Ordered record of around, handler, terminal and unwind events.")
+
+(defvar clime-test--around-binding nil
+  "Dynamic variable an `:around' wrapper binds for the whole run.")
+
+(declare-function clime-run-set-exit-code "clime-run" (code))
+(defvar clime-run--exit-code-override)
+
+(defun clime-test--around-log (entry)
+  "Append ENTRY to `clime-test--around-log'."
+  (setq clime-test--around-log (append clime-test--around-log (list entry))))
+
+(defun clime-test--around-app ()
+  "Return a fresh app declaring `:around' through the DSL, with terminal logging."
+  (eval '(clime-app clime-test--around
+           :around (lambda (thunk)
+                     (clime-test--around-log 'enter)
+                     (let ((clime-test--around-binding 'bound))
+                       (unwind-protect (funcall thunk)
+                         (clime-test--around-log 'unwind))))
+           (clime-command ok
+             (clime-handler (_ctx)
+               (clime-test--around-log (list 'handler clime-test--around-binding))
+               "ok"))
+           (clime-command override
+             (clime-handler (_ctx)
+               (clime-run-set-exit-code 7)
+               (princ "OUT\n")
+               nil))
+           (clime-command override-then-boom
+             (clime-handler (_ctx)
+               (clime-run-set-exit-code 7)
+               (error "boom")))
+           (clime-command boom
+             (clime-handler (_ctx)
+               (clime-test--around-log 'handler)
+               (error "boom"))))
+        t)
+  (setf (clime-app-on-lifecycle clime-test--around)
+        (list (lambda (event)
+                (unless (eq 'started (clime-invocation-event-phase event))
+                  (clime-test--around-log
+                   (list 'terminal (clime-invocation-event-exit-code event)
+                         clime-test--around-binding))))))
+  clime-test--around)
+
+(defun clime-test--around-run (app argv)
+  "Run APP with ARGV quietly; return (CODE . LOG)."
+  (let ((clime-test--around-log nil)
+        (debug-on-error nil)
+        (inhibit-message t))
+    (let (code)
+      (with-output-to-string (setq code (clime-run app argv)))
+      (cons code clime-test--around-log))))
+
+(ert-deftest clime-test-run/around-once-unwind-on-normal-return ()
+  "A1: `:around' wraps parse, dispatch and the terminal exactly once."
+  (let ((result (clime-test--around-run (clime-test--around-app) '("ok"))))
+    (should (equal '(0 enter (handler bound) (terminal 0 bound) unwind) result))))
+
+(ert-deftest clime-test-run/around-unwind-on-handler-error ()
+  "A2: the wrapper's unwind runs when the handler signals."
+  (let ((result (clime-test--around-run (clime-test--around-app) '("boom"))))
+    (should (equal '(1 enter handler (terminal 1 bound) unwind) result))))
+
+(ert-deftest clime-test-run/around-unwind-on-usage-error ()
+  "A3: the wrapper's unwind runs on a usage error; the parse is inside it."
+  (let ((result (clime-test--around-run (clime-test--around-app) '("ok" "--nope"))))
+    (should (equal '(2 enter (terminal 2 bound) unwind) result))))
+
+(ert-deftest clime-test-run/around-thunk-single-call-and-failures ()
+  "A5: the thunk runs at most once; wrapper failures keep exactly one terminal."
+  (let ((app (clime-test--around-app)))
+    (dolist (case `((twice ,(lambda (thunk) (funcall thunk) (funcall thunk)))
+                    (after ,(lambda (thunk) (funcall thunk) (error "wrapper boom")))
+                    (never ,(lambda (_thunk) nil))))
+      (ert-info ((format "%s" (car case)))
+        (setf (clime-app-around app) (cadr case))
+        (let ((clime-test--around-log nil)
+              (debug-on-error nil)
+              (inhibit-message t))
+          (should-error (with-output-to-string (clime-run app '("ok"))))
+          (should (equal (if (eq (car case) 'never)
+                             nil
+                           '((handler nil) (terminal 0 nil)))
+                         clime-test--around-log)))))))
+
+(ert-deftest clime-test-run/exit-override-on-normal-return ()
+  "E1: an override set by a normally returning handler is the exit, in the
+terminal event and in the return value; it does not leak into the next run."
+  (let ((app (clime-test--around-app)))
+    (should (equal '(7 enter (terminal 7 bound) unwind)
+                   (clime-test--around-run app '("override"))))
+    ;; E4: a fresh run is not affected.
+    (should (equal 0 (car (clime-test--around-run app '("ok")))))))
+
+(ert-deftest clime-test-run/exit-override-never-masks-errors ()
+  "E2/E3: a signalled error stays 1 and a usage error stays 2."
+  (let ((app (clime-test--around-app)))
+    (should (equal '(1 enter (terminal 1 bound) unwind)
+                   (clime-test--around-run app '("override-then-boom"))))
+    (setf (clime-app-around app)
+          (lambda (thunk) (clime-run-set-exit-code 7) (funcall thunk)))
+    (should (equal '(2 (terminal 2 nil))
+                   (clime-test--around-run app '("ok" "--nope"))))))
+
+(ert-deftest clime-test-run/exit-override-validates-code ()
+  "The override accepts only an integer process status 0-255."
+  (let ((clime-run--exit-code-override nil))
+    (clime-run-set-exit-code 255)
+    (should (equal 255 clime-run--exit-code-override))
+    (dolist (bad '(-1 256 "3" nil 1.5))
+      (should-error (clime-run-set-exit-code bad) :type 'wrong-type-argument))
+    (should (equal 255 clime-run--exit-code-override))))
+
+(ert-deftest clime-test-run/lifecycle-terminal-after-output-before-return ()
+  "L1: handler stdout, then the terminal with the final code, then the caller."
+  (let* ((app (clime-test--around-app))
+         (clime-test--around-log nil)
+         (inhibit-message t)
+         (stream
+          (with-output-to-string
+            (setf (clime-app-on-lifecycle app)
+                  (list (lambda (event)
+                          (unless (eq 'started (clime-invocation-event-phase event))
+                            (princ (format "TERMINAL %s\n"
+                                           (clime-invocation-event-exit-code event)))))))
+            (princ (format "RETURN %s\n" (clime-run app '("override")))))))
+    (should (equal "OUT\nTERMINAL 7\nRETURN 7\n" stream))))
+
+;;; ─── Batch Argv Text Encoding ───────────────────────────────────────
+
+;; Under LC_ALL=C Emacs hands the launcher unibyte argv octets.  Text
+;; parameter values must arrive as characters; path and opaque values
+;; keep their octets; routing tokens, stdin and direct `clime-run' are
+;; left alone.
+
+(defconst clime-test-run--argv-text "café — 🐕"
+  "BMP and non-BMP text sent through launcher argv.")
+
+(defconst clime-test-run--argv-octets
+  (encode-coding-string clime-test-run--argv-text 'utf-8-unix)
+  "The UTF-8 octets a C-locale Emacs receives for the argv text.")
+
+(defvar clime-test-run--argv-seen nil
+  "Context params observed by the argv probe handler, or `unset'.")
+
+(defmacro clime-test-run--with-argv-types (&rest body)
+  "Run BODY with the argv probe's custom types registered."
+  (declare (indent 0) (debug t))
+  `(unwind-protect
+       (progn
+         (clime-register-type 'clime-test-argv-blob
+                              (lambda () (list :parse #'identity :describe "blob"
+                                               :argv-encoding 'opaque)))
+         (clime-register-type 'clime-test-argv-word
+                              (lambda () (list :parse #'identity :describe "word")))
+         (clime-register-type 'clime-test-argv-via-file
+                              (lambda () (clime-resolve-type 'file)))
+         ,@body)
+     (dolist (name '(clime-test-argv-blob clime-test-argv-word
+                                          clime-test-argv-via-file))
+       (remhash name clime-type-registry))))
+
+(defun clime-test-run--argv-app ()
+  "Return the argv probe app; every handler captures its params."
+  (let ((capture (lambda (ctx)
+                   (setq clime-test-run--argv-seen (clime-context-params ctx))
+                   nil))
+        (option (lambda (name &rest props)
+                  (apply #'clime-make-option :name name
+                         :flags (list (format "--%s" name)) props))))
+    (clime-make-app
+     :name "argv" :version "1"
+     :children
+     (list
+      (cons "text" (clime-make-command
+                    :name "text" :handler capture
+                    :args (list (clime-make-arg :name 'value :required nil))
+                    :options (list (funcall option 'note)
+                                   (funcall option 'tag :multiple t)
+                                   (funcall option 'count :type 'integer)
+                                   (funcall option 'word :type 'clime-test-argv-word)
+                                   (funcall option 'café))))
+      (cons "many" (clime-make-command
+                    :name "many" :handler capture
+                    :args (list (clime-make-arg :name 'items :nargs :rest))))
+      ;; No positional: multiple options consume tokens greedily.
+      (cons "tags" (clime-make-command
+                    :name "tags" :handler capture
+                    :options (list (funcall option 'tag :multiple t)
+                                   (funcall option 'part :multiple t
+                                            :separator ","))))
+      (cons "path" (clime-make-command
+                    :name "path" :handler capture
+                    :args (list (clime-make-arg :name 'file :type 'file :required nil))
+                    :options (list (funcall option 'dir :type 'directory)
+                                   (funcall option 'any :type 'path)
+                                   (funcall option 'blob :type 'clime-test-argv-blob)
+                                   (funcall option 'via :type 'clime-test-argv-via-file))))
+      (cons "pick" (clime-make-command
+                    :name "pick" :handler capture
+                    :options (list (funcall option 'num-or-file
+                                            :type '(choice integer file))
+                                   (funcall option 'word-or-file
+                                            :type '(choice (member "café") file)))))
+      (cons "café" (clime-make-command :name "café" :handler capture))))))
+
+(defun clime-test-run--argv-batch (&rest args)
+  "Run the argv probe app through `clime-run-batch' with launcher ARGS.
+Return the exit code passed to `kill-emacs'."
+  (setq clime-test-run--argv-seen 'unset)
+  (let ((app (clime-test-run--argv-app))
+        (command-line-args-left (cons "--" args))
+        (exit-code nil))
+    (cl-letf (((symbol-function 'kill-emacs)
+               (lambda (&optional code) (setq exit-code code))))
+      (with-output-to-string (clime-run-batch app)))
+    exit-code))
+
+(defun clime-test-run--argv-type-parse (type raw)
+  "Return what TYPE's own parser makes of RAW, without argv decoding."
+  (funcall (plist-get (clime-resolve-type type) :parse) raw))
+
+(ert-deftest clime-test-run/batch-argv-decodes-text-values ()
+  "Positional, option, --flag=value, multiple and rest text values decode."
+  (clime-test-run--with-argv-types
+    (let ((octets clime-test-run--argv-octets)
+          (text clime-test-run--argv-text))
+      (should (= 0 (clime-test-run--argv-batch
+                    "text" octets "--note" octets "--tag" "x" "--tag" octets
+                    "--count" "3" "--word" octets)))
+      (let ((value (plist-get clime-test-run--argv-seen 'value)))
+        (should (equal text value))
+        (should (multibyte-string-p value))
+        (should (= 8 (length value)))
+        (should (equal "CAFÉ — 🐕" (upcase value))))
+      (should (equal text (plist-get clime-test-run--argv-seen 'note)))
+      (should (equal (list "x" text) (plist-get clime-test-run--argv-seen 'tag)))
+      (should (eql 3 (plist-get clime-test-run--argv-seen 'count)))
+      (should (equal text (plist-get clime-test-run--argv-seen 'word)))
+      (should (= 0 (clime-test-run--argv-batch "text" (concat "--note=" octets))))
+      (should (equal text (plist-get clime-test-run--argv-seen 'note)))
+      (should (= 0 (clime-test-run--argv-batch "many" octets "x" octets)))
+      (should (equal (list text "x" text)
+                     (plist-get clime-test-run--argv-seen 'items))))))
+
+(ert-deftest clime-test-run/batch-argv-decodes-greedy-multiple-values ()
+  "Greedy multiple option values decode, the first token and later ones.
+Each row puts the non-ASCII value in one position only, so the first and
+the subsequent greedy token are witnessed separately."
+  (clime-test-run--with-argv-types
+    (let* ((text clime-test-run--argv-text)
+           (octets clime-test-run--argv-octets)
+           (other "naïve ☃")
+           (other-octets (encode-coding-string other 'utf-8-unix))
+           (tags (lambda () (plist-get clime-test-run--argv-seen 'tag))))
+      (should (= 0 (clime-test-run--argv-batch "tags" "--tag" octets other-octets)))
+      (should (equal (list text other) (funcall tags)))
+      (should (cl-every #'multibyte-string-p (funcall tags)))
+      (should (= 0 (clime-test-run--argv-batch "tags" "--tag" octets "x")))
+      (should (equal (list text "x") (funcall tags)))
+      (should (= 0 (clime-test-run--argv-batch "tags" "--tag" "x" other-octets)))
+      (should (equal (list "x" other) (funcall tags)))
+      (should (= 2 (clime-test-run--argv-batch "tags" "--tag" "x" "caf\351")))
+      (should (eq 'unset clime-test-run--argv-seen))
+      (should (= 0 (clime-test-run--argv-batch
+                    "tags" "--part" (concat octets ",x") other-octets)))
+      (should (equal (list text "x" other)
+                     (plist-get clime-test-run--argv-seen 'part))))))
+
+(ert-deftest clime-test-run/batch-argv-leaves-ascii-and-decoded-text ()
+  "ASCII and already decoded (UTF-8 locale) argv values are unchanged."
+  (clime-test-run--with-argv-types
+    (should (= 0 (clime-test-run--argv-batch "text" "cafe")))
+    (should (equal "cafe" (plist-get clime-test-run--argv-seen 'value)))
+    (should-not (multibyte-string-p (plist-get clime-test-run--argv-seen 'value)))
+    (should (= 0 (clime-test-run--argv-batch "text" clime-test-run--argv-text)))
+    (should (equal clime-test-run--argv-text
+                   (plist-get clime-test-run--argv-seen 'value)))))
+
+(ert-deftest clime-test-run/batch-argv-keeps-path-and-opaque-octets ()
+  "Path types, types delegating to them and opaque types keep argv octets.
+The invalid UTF-8 spelling stands for a non-UTF-8 Linux file name."
+  (clime-test-run--with-argv-types
+    (dolist (raw (list (concat "/tmp/" clime-test-run--argv-octets)
+                       "/tmp/caf\351\377"))
+      (should (= 0 (clime-test-run--argv-batch
+                    "path" raw "--dir" raw "--any" raw "--blob" raw "--via" raw)))
+      (let ((seen clime-test-run--argv-seen))
+        (should (equal (clime-test-run--argv-type-parse 'file raw)
+                       (plist-get seen 'file)))
+        (should (equal (clime-test-run--argv-type-parse 'directory raw)
+                       (plist-get seen 'dir)))
+        (should (equal (clime-test-run--argv-type-parse 'path raw)
+                       (plist-get seen 'any)))
+        (should (equal (clime-test-run--argv-type-parse 'file raw)
+                       (plist-get seen 'via)))
+        (should (equal raw (plist-get seen 'blob)))
+        (should-not (multibyte-string-p (plist-get seen 'blob)))))))
+
+(ert-deftest clime-test-run/batch-argv-choice-branches-use-own-encoding ()
+  "Each choice branch sees the argv value in its own encoding."
+  (clime-test-run--with-argv-types
+    (let ((cafe (encode-coding-string "café" 'utf-8-unix)))
+      (should (= 0 (clime-test-run--argv-batch "pick" "--word-or-file" cafe)))
+      (should (equal "café" (plist-get clime-test-run--argv-seen 'word-or-file)))
+      (dolist (raw '("caf\351" "\377\376"))
+        (should (= 0 (clime-test-run--argv-batch "pick" "--word-or-file" raw
+                                                 "--num-or-file" raw)))
+        (should (equal (clime-test-run--argv-type-parse 'file raw)
+                       (plist-get clime-test-run--argv-seen 'word-or-file)))
+        (should (equal (clime-test-run--argv-type-parse 'file raw)
+                       (plist-get clime-test-run--argv-seen 'num-or-file))))
+      (should (= 0 (clime-test-run--argv-batch "pick" "--num-or-file" "42")))
+      (should (eql 42 (plist-get clime-test-run--argv-seen 'num-or-file))))))
+
+(ert-deftest clime-test-run/batch-argv-rejects-malformed-utf8-text ()
+  "Malformed UTF-8 in a text slot is a usage error before the handler.
+Cases: Latin-1, overlong, surrogate, beyond U+10FFFF, truncated."
+  (clime-test-run--with-argv-types
+    (dolist (raw '("caf\351" "\300\200" "\355\240\200" "\364\220\200\200"
+                   "\360\237\220"))
+      (dolist (args (list (list "text" raw) (list "text" "--note" raw)
+                          (list "text" "--word" raw) (list "many" "x" raw)))
+        (should (= 2 (apply #'clime-test-run--argv-batch args)))
+        (should (eq 'unset clime-test-run--argv-seen))))))
+
+(ert-deftest clime-test-run/batch-argv-leaves-stdin-and-routing-tokens ()
+  "Stdin content, command names and flag spellings are not decoded."
+  (clime-test-run--with-argv-types
+    (let ((octets clime-test-run--argv-octets)
+          (cafe (encode-coding-string "café" 'utf-8-unix)))
+      (cl-letf (((symbol-function 'clime--read-stdin) (lambda () octets)))
+        (should (= 0 (clime-test-run--argv-batch "text" "-")))
+        (should (equal octets (plist-get clime-test-run--argv-seen 'value)))
+        (should-not (multibyte-string-p (plist-get clime-test-run--argv-seen 'value))))
+      (should (= 2 (clime-test-run--argv-batch cafe)))
+      (should (= 2 (clime-test-run--argv-batch "text" (concat "--" cafe) "x"))))))
+
+(ert-deftest clime-test-run/direct-run-leaves-argv-octets ()
+  "Direct `clime-run' callers keep unibyte argv values as given."
+  (clime-test-run--with-argv-types
+    (setq clime-test-run--argv-seen 'unset)
+    (should (= 0 (clime-run (clime-test-run--argv-app)
+                            (list "text" clime-test-run--argv-octets))))
+    (should (equal clime-test-run--argv-octets
+                   (plist-get clime-test-run--argv-seen 'value)))
+    (should-not (multibyte-string-p (plist-get clime-test-run--argv-seen 'value)))))
+
+(ert-deftest clime-test-run/batch-argv-nested-direct-runs-keep-octets ()
+  "A direct `clime-run' nested in a batch handler keeps argv octets.
+The nested run gets a fresh list, then the very list the batch run got:
+holding that list does not make the nested run the launcher entry."
+  (clime-test-run--with-argv-types
+    (let* ((octets clime-test-run--argv-octets)
+           (batch-argv (list "text" octets))
+           (inner (clime-test-run--argv-app))
+           (outer-value nil)
+           (nested nil)
+           (outer
+            (clime-make-app
+             :name "outer" :version "1"
+             :children
+             (list
+              (cons "text"
+                    (clime-make-command
+                     :name "text"
+                     :args (list (clime-make-arg :name 'value))
+                     :handler
+                     (lambda (ctx)
+                       (setq outer-value (plist-get (clime-context-params ctx) 'value))
+                       (dolist (nested-argv (list (copy-sequence batch-argv)
+                                                  batch-argv))
+                         (setq clime-test-run--argv-seen 'unset)
+                         (push (cons (clime-run inner nested-argv)
+                                     (plist-get clime-test-run--argv-seen 'value))
+                               nested))
+                       nil))))))
+           (command-line-args-left (cons "--" batch-argv))
+           (exit-code nil))
+      (cl-letf (((symbol-function 'kill-emacs)
+                 (lambda (&optional code) (setq exit-code code))))
+        (with-output-to-string (clime-run-batch outer)))
+      (should (eql 0 exit-code))
+      (should (equal clime-test-run--argv-text outer-value))
+      (should (equal (list (cons 0 octets) (cons 0 octets)) (reverse nested)))
+      (dolist (entry nested)
+        (should-not (multibyte-string-p (cdr entry)))))))
+
 (provide 'clime-run-tests)
 ;;; clime-run-tests.el ends here

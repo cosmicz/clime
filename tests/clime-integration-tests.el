@@ -424,9 +424,11 @@ Guards against the load-path fix regressing missing-argument handling."
 
 ;;; ─── Shebang Error Handling ─────────────────────────────────────────────
 
-(ert-deftest clime-test-integration/shebang-version-is-3 ()
-  "Version 3 adds the shared leading timeout option to generated headers."
-  (should (equal "3" clime-make--shebang-version)))
+(ert-deftest clime-test-integration/shebang-version-is-5 ()
+  "Version 3 added the shared leading timeout option to generated headers;
+version 4 ignores SIGPIPE before exec; version 5 does so before the
+variable assignments, which dash dropped after the trap."
+  (should (equal "5" clime-make--shebang-version)))
 
 (ert-deftest clime-test-integration/shebang-contains-error-handler ()
   "Generated shebang catches errors, not just end-of-file."
@@ -807,6 +809,114 @@ The app has a `clime-app' form and `provide' but no `;;; Entrypoint:' section."
      (let ((result (clime-test--run-script app-file '("hello" "world"))))
        (should (= 0 (car result)))
        (should (equal "Hello, world!" (cdr result)))))))
+
+;;; ─── Launcher under other POSIX shells ─────────────────────────────────
+
+;; Assignments written before a special builtin such as `trap' reach the
+;; next command in bash, but not in dash, which is /bin/sh on Debian and
+;; Ubuntu.  So the launcher is run here by sh and by dash explicitly.
+
+(defun clime-test--dash ()
+  "Return the dash executable.
+Absent dash skips locally but fails under GitHub Actions, where the
+dash leg is required."
+  (or (executable-find "dash")
+      (if (getenv "GITHUB_ACTIONS")
+          (ert-fail "dash is required in CI but not on PATH")
+        (ert-skip "dash not on PATH"))))
+
+(defun clime-test--write-env-app (file-path)
+  "Write an app to FILE-PATH whose `show-env' prints the launcher variables."
+  (with-temp-file file-path
+    (insert ";;; test-app.el --- test  -*- lexical-binding: t; -*-\n"
+            ";;; Code:\n"
+            "(require 'clime)\n"
+            "(clime-app test-app :version \"1.0.0\" :help \"Test app.\"\n"
+            "  (clime-command hello :help \"Say hello\"\n"
+            "    (clime-arg name :help \"Name\")\n"
+            "    (clime-handler (ctx)\n"
+            "      (clime-let ctx (name) (format \"Hello, %s!\" name))))\n"
+            "  (clime-command show-env :help \"Print launcher variables\"\n"
+            "    (clime-handler (_ctx)\n"
+            "      (mapconcat (lambda (name) (format \"%s=%s\" name (getenv name)))\n"
+            "                 '(\"CLIME_MAIN_APP\" \"CLIME_ARGV0\" \"CLIME_TEST_USER_ENTRY\")\n"
+            "                 \"\\n\"))))\n"
+            "(provide 'test-app)\n"
+            ";;; test-app.el ends here\n")))
+
+(defun clime-test--run-under-shell (shell script args)
+  "Run SCRIPT with ARGS under SHELL; return (EXIT STDOUT STDERR).
+The launcher variables are removed from the environment first, so only
+the launcher itself can supply them."
+  (let ((process-environment
+         (append '("CLIME_MAIN_APP" "CLIME_ARGV0" "CLIME_TEST_USER_ENTRY=kept")
+                 process-environment))
+        (stderr (make-temp-file "clime-test-stderr-")))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((exit (apply #'call-process shell nil (list t stderr) nil script args)))
+            (list exit (buffer-string)
+                  (with-temp-buffer (insert-file-contents stderr) (buffer-string)))))
+      (delete-file stderr))))
+
+(defun clime-test--check-launcher-under-shells (app-file)
+  "Check that APP-FILE's launcher runs the app alike under sh and dash."
+  (dolist (shell (list "/bin/sh" (clime-test--dash)))
+    (ert-info ((format "shell %s" shell))
+      (let ((help (clime-test--run-under-shell shell app-file '("--help"))))
+        (should (equal '(0 "") (list (nth 0 help) (nth 2 help))))
+        (should (string-prefix-p (format "Usage: %s COMMAND\n"
+                                         (file-name-nondirectory app-file))
+                                 (nth 1 help))))
+      (should (equal (list 0 (format "CLIME_MAIN_APP=test-app\nCLIME_ARGV0=%s\n\
+CLIME_TEST_USER_ENTRY=kept\n" app-file) "")
+                     (clime-test--run-under-shell shell app-file '("show-env"))))
+      (should (equal '(0 "Hello, two  words!\n" "")
+                     (clime-test--run-under-shell
+                      shell app-file '("hello" "two  words")))))))
+
+(ert-deftest clime-test-integration/quickstart-launcher-runs-under-dash ()
+  "A quickstart launcher passes its variables to Emacs under sh and dash.
+The app sees CLIME_MAIN_APP, CLIME_ARGV0 and an inherited user variable,
+and prints its usage and its arguments unchanged."
+  (clime-test-with-temp-dir
+   (let ((app-file (expand-file-name "test-app.el")))
+     (clime-test--write-env-app app-file)
+     (should (= 0 (car (clime-test--run-script clime-test--clime-make
+                                               (list "quickstart" app-file)))))
+     (clime-test--check-launcher-under-shells app-file))))
+
+(ert-deftest clime-test-integration/init-regenerates-v4-launcher ()
+  "init replaces a real version 4 launcher, keeping the app body byte for byte.
+Version 4 put the variables before the SIGPIPE trap, so dash dropped them."
+  (clime-test-with-temp-dir
+   (let* ((app-file (expand-file-name "test-app.el"))
+          (v4 (with-temp-buffer
+                (insert-file-contents
+                 (expand-file-name "tests/fixtures/clime-launcher-v4-header.txt"
+                                   clime-test--project-root))
+                (buffer-string)))
+          body)
+     ;; A quickstart body (with its entrypoint) under the version 4 header.
+     (clime-test--write-env-app app-file)
+     (should (= 0 (car (clime-test--run-script clime-test--clime-make
+                                               (list "quickstart" app-file)))))
+     (setq body (with-temp-buffer
+                  (insert-file-contents app-file)
+                  (string-join (nthcdr 2 (split-string (buffer-string) "\n")) "\n")))
+     (with-temp-file app-file (insert v4 body))
+     (set-file-modes app-file #o755)
+     (should (= 4 (clime-make--shebang-file-version app-file)))
+     (let ((result (clime-test--run-script
+                    clime-test--clime-make
+                    (list "init" app-file "--env" "CLIME_MAIN_APP=test-app"))))
+       (should (= 0 (car result)))
+       (should (string-match-p "updated" (cdr result))))
+     (should (= (string-to-number clime-make--shebang-version)
+                (clime-make--shebang-file-version app-file)))
+     (let ((text (with-temp-buffer (insert-file-contents app-file) (buffer-string))))
+       (should (equal body (string-join (nthcdr 2 (split-string text "\n")) "\n"))))
+     (clime-test--check-launcher-under-shells app-file))))
 
 ;;; ─── Init/Quickstart --output ───────────────────────────────────────────
 
@@ -1497,6 +1607,202 @@ Catches the extra-paren bug that caused Invalid read syntax at runtime."
   (should (equal clime-make--no-jit-eval
                  "(setq native-comp-jit-compilation nil)")))
 
+;; ── init handler: --batch-hygiene ──
+
+(defun clime-test--init-usage-error (argv)
+  "Run init with ARGV; return the `clime-usage-error' message, or nil."
+  (condition-case err
+      (progn (clime-make--init-handler (clime-test--run-make argv)) nil)
+    (clime-usage-error (error-message-string err))))
+
+(ert-deftest clime-test-integration/init-batch-hygiene-after-load-path ()
+  "M1: --batch-hygiene emits its form after -L and before the app-load eval.
+Generic --eval forms keep their place before -L."
+  (clime-test-with-temp-dir
+   (let ((app-file (expand-file-name "test-app.el")))
+     (clime-test--write-app-source app-file)
+     (clime-make--init-handler
+      (clime-test--run-make
+       (list "init" "--eval" "(setq clime-marker 99)" "--batch-hygiene"
+             "--batch-hygiene-spec" "(:services ((\"serve\" \"start\")))" app-file)))
+     (let* ((line2 (clime-test--make-shebang-line2 app-file))
+            (i-eval (string-search "(setq clime-marker 99)" line2))
+            (i-path (string-search " -L " line2))
+            (i-hyg (string-search "(require 'clime-batch-hygiene)" line2))
+            (i-load (string-search "with-temp-buffer" line2)))
+       (should (and i-eval i-path i-hyg i-load))
+       (should (< i-eval i-path))
+       (should (< i-path i-hyg))
+       (should (< i-hyg i-load))
+       (should (string-search
+                "(clime-batch-hygiene '(:services ((\\\"serve\\\" \\\"start\\\"))))"
+                line2)))
+     ;; the generated script still loads and runs
+     (let ((result (clime-test--run-script app-file '("hello" "world"))))
+       (should (= 0 (car result)))
+       (should (equal "Hello, world!" (cdr result)))))))
+
+(ert-deftest clime-test-integration/init-batch-hygiene-default-and-spec-rules ()
+  "M1: without the flag nothing is emitted; without a spec the call is bare;
+a bad spec is a usage error that names the spec."
+  (clime-test-with-temp-dir
+   (let ((app-file (expand-file-name "test-app.el")))
+     (clime-test--write-app-source app-file)
+     (clime-make--init-handler (clime-test--run-make (list "init" app-file)))
+     (should-not (string-search "batch-hygiene" (clime-test--make-shebang-line2 app-file)))
+     (clime-make--init-handler
+      (clime-test--run-make (list "init" "--force" "--batch-hygiene" app-file)))
+     (should (string-search
+              "(progn (require 'clime-batch-hygiene) (clime-batch-hygiene))"
+              (clime-test--make-shebang-line2 app-file)))
+     (dolist (bad '("(:services" "(:services\n())" "(:services \"x\")" "(:bogus ())"
+                    "(:services ((\"a\")) :value-options (1))"))
+       (ert-info ((format "spec %S" bad))
+         (should (string-match-p
+                  "--batch-hygiene-spec"
+                  (or (clime-test--init-usage-error
+                       (list "init" "--force" "--batch-hygiene"
+                             "--batch-hygiene-spec" bad app-file))
+                      ""))))))))
+
+(ert-deftest clime-test-integration/init-batch-hygiene-rejects-standalone ()
+  "M3: --standalone with --batch-hygiene is refused before anything is written.
+The specific conflict reason is asserted: an unknown flag is also a usage error."
+  (clime-test-with-temp-dir
+   (let ((app-file (expand-file-name "test-app.el")))
+     (clime-test--write-app-source app-file)
+     (let ((before (with-temp-buffer (insert-file-contents-literally app-file)
+                                     (buffer-string))))
+       (should (string-match-p
+                "--batch-hygiene cannot be combined with --standalone"
+                (or (clime-test--init-usage-error
+                     (list "init" "--standalone" "--batch-hygiene" app-file))
+                    "")))
+       (should (equal before (with-temp-buffer (insert-file-contents-literally app-file)
+                                               (buffer-string))))))))
+
+(defun clime-test--quickstart-usage-error (argv)
+  "Run quickstart with ARGV; return the `clime-usage-error' message, or nil."
+  (condition-case err
+      (progn (clime-make--quickstart-handler (clime-test--run-make argv)) nil)
+    (clime-usage-error (error-message-string err))))
+
+(defun clime-test--file-bytes (file)
+  "Return FILE's exact bytes, or nil when it does not exist."
+  (and (file-exists-p file)
+       (with-temp-buffer (insert-file-contents-literally file) (buffer-string))))
+
+(ert-deftest clime-test-integration/quickstart-batch-hygiene-refuses-before-writing ()
+  "M3: quickstart refuses --standalone and a malformed spec before any write.
+Each refusal is tried without -o, with an absent -o target and with an
+existing one: the source and an existing target keep their bytes, and an
+absent target (and its directory) is not created."
+  (clime-test-with-temp-dir
+   (let ((app-file (expand-file-name "test-app.el"))
+         (absent (expand-file-name "out/test-app"))
+         (existing (expand-file-name "existing-app")))
+     (clime-test--write-app-source app-file)
+     (with-temp-file existing (insert ";; preexisting target\n"))
+     (let ((source-bytes (clime-test--file-bytes app-file))
+           (existing-bytes (clime-test--file-bytes existing)))
+       (dolist (case '((("--standalone" "--batch-hygiene")
+                        "--batch-hygiene cannot be combined with --standalone")
+                       (("--batch-hygiene" "--batch-hygiene-spec" "(:bogus ())")
+                        "invalid --batch-hygiene-spec")))
+         (dolist (output (list nil absent existing))
+           (ert-info ((format "%S output %S" (car case) output))
+             (should (string-match-p
+                      (regexp-quote (cadr case))
+                      (or (clime-test--quickstart-usage-error
+                           (append '("quickstart") (car case)
+                                   (when output (list "-o" output))
+                                   (list app-file)))
+                          "")))
+             (should (equal source-bytes (clime-test--file-bytes app-file)))
+             (should (equal existing-bytes (clime-test--file-bytes existing)))
+             (should-not (file-exists-p absent))
+             (should-not (file-exists-p (file-name-directory absent))))))))))
+
+;; ── consumer witness: inlined batch entry vs declarations (W1) ──
+;;
+;; A scratch consumer that needs only R1/R2: dynamic context around the whole
+;; run, cleanup, a success-only exit override and a footer on exit 0.  The
+;; inlined variant copies `clime-run-batch' the way Embead's entry does; the
+;; declarative variant uses `:around', `clime-run-set-exit-code' and the
+;; terminal `:on-lifecycle' event.  Both must be byte-identical.
+
+(defun clime-test--witness-source (declarative)
+  "Return the scratch consumer source, DECLARATIVE or inlined."
+  (concat
+   ";;; wit.el --- consumer witness -*- lexical-binding: t; -*-\n"
+   "(require 'clime)\n"
+   "(defvar wit--ctx nil)\n"
+   "(defvar wit--override nil)\n"
+   "(clime-app wit :version \"1\"\n"
+   (if declarative
+       (concat
+        "  :around (lambda (thunk) (let ((wit--ctx 'bound)) (unwind-protect (funcall thunk) (message \"cleanup %s\" wit--ctx))))\n"
+        "  :on-lifecycle (lambda (event) (when (and (not (eq 'started (clime-invocation-event-phase event))) (eql 0 (clime-invocation-event-exit-code event))) (princ (format \"footer %s\\n\" wit--ctx))))\n")
+     "")
+   "  (clime-command ok (clime-handler (_ctx) (format \"hello %s\" wit--ctx)))\n"
+   "  (clime-command fail (clime-handler (_ctx) (error \"kaput %s\" wit--ctx)))\n"
+   "  (clime-command verdict (clime-handler (_ctx) "
+   (if declarative "(clime-run-set-exit-code 3)" "(setq wit--override 3)")
+   " (princ \"verdict\\n\") nil)))\n"
+   (if declarative
+       "(defun wit-main () (clime-run-batch wit))\n"
+     (concat
+      "(defun wit-main ()\n"
+      "  (let ((wit--ctx 'bound) (wit--override nil))\n"
+      "    (let ((args command-line-args-left) (argv0 (getenv \"CLIME_ARGV0\")))\n"
+      "      (when (and argv0 (not (string-empty-p argv0)))\n"
+      "        (setf (clime-app-argv0 wit) (file-name-nondirectory argv0)))\n"
+      "      (when (and args (string= (car args) \"--\")) (setq args (cdr args)))\n"
+      "      (setq command-line-args-left nil)\n"
+      "      (let* ((code (clime-run wit args))\n"
+      "             (code (if (and (eql code 0) wit--override) wit--override code)))\n"
+      "        (when (eql code 0) (princ (format \"footer %s\\n\" wit--ctx)))\n"
+      "        (message \"cleanup %s\" wit--ctx)\n"
+      "        (kill-emacs code)))))\n"))
+   "(when (clime-main-script-p 'wit) (wit-main))\n"))
+
+(defun clime-test--witness-run (launcher args)
+  "Run LAUNCHER with ARGS; return (EXIT STDOUT STDERR) as exact bytes."
+  (let ((err (make-temp-file "clime-wit-err-"))
+        (process-environment (cons "CLIME_INVOCATION_ID=" process-environment)))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((code (apply #'call-process launcher nil (list t err) nil args)))
+            (list code (buffer-string)
+                  (with-temp-buffer (insert-file-contents err) (buffer-string)))))
+      (delete-file err))))
+
+(ert-deftest clime-test-integration/consumer-witness-inlined-vs-declarative ()
+  "W1: the declarative consumer is byte-identical to the inlined one."
+  (clime-test-with-temp-dir
+   (let (launchers)
+     (dolist (variant '(nil t))
+       (let* ((dir (file-name-as-directory
+                    (expand-file-name (if variant "decl" "inline"))))
+              (file (expand-file-name "wit" dir)))
+         (make-directory dir)
+         (with-temp-file file (insert (clime-test--witness-source variant)))
+         (clime-make--init-handler
+          (clime-test--run-make
+           (list "init" "--no-jit" "--env" "CLIME_MAIN_APP=wit" file)))
+         (push file launchers)))
+     (setq launchers (nreverse launchers))
+     (dolist (case '((("ok") 0) (("fail") 1) (("ok" "--nope") 2) (("verdict") 3)))
+       (ert-info ((format "argv %S" (car case)))
+         (let ((inline (clime-test--witness-run (car launchers) (car case)))
+               (decl (clime-test--witness-run (cadr launchers) (car case))))
+           (should (equal (cadr case) (car inline)))
+           (should (string-search "cleanup bound" (nth 2 inline)))
+           (should (equal inline decl)))))
+     ;; Batch `message' starts a fresh line after unterminated stdout state.
+     (should (equal '(0 "hello bound\nfooter bound\n" "\ncleanup bound\n")
+                    (clime-test--witness-run (cadr launchers) '("ok")))))))
+
 ;; ── init handler: --no-jit / --eval flags ──
 
 (ert-deftest clime-test-integration/init-no-jit-injects-eval ()
@@ -1701,6 +2007,77 @@ lexical-load loop) and the generated script still runs."
      (let ((result (clime-test--run-script app-file '("hello" "world"))))
        (should (= 0 (car result)))
        (should (equal "Hello, world!" (cdr result)))))))
+
+;;; ─── Launcher Argv Text Encoding ────────────────────────────────────────
+
+(defun clime-test--write-argv-probe (file-path)
+  "Write an app to FILE-PATH that reports its argv values in ASCII.
+`show' prints the text value's multibyteness, length, upcased code
+points and `locale-coding-system'; `exists' checks a file argument."
+  (with-temp-file file-path
+    (insert ";;; argv-probe.el --- probe  -*- lexical-binding: t; -*-\n"
+            ";;; Code:\n"
+            "(require 'clime)\n"
+            "(clime-app argv-probe :version \"1\" :help \"Argv probe.\"\n"
+            "  (clime-command show :help \"Describe text\"\n"
+            "    (clime-arg value :help \"Text\")\n"
+            "    (clime-handler (ctx)\n"
+            "      (let ((v (clime-ctx-get ctx 'value)))\n"
+            "        (format \"mb=%s len=%d up=%S lcs=%S\" (multibyte-string-p v)\n"
+            "                (length v) (append (upcase v) nil) locale-coding-system))))\n"
+            "  (clime-command exists :help \"Check a file\"\n"
+            "    (clime-arg file :type 'file :help \"File\")\n"
+            "    (clime-handler (ctx)\n"
+            "      (format \"exists=%s\" (file-exists-p (clime-ctx-get ctx 'file))))))\n"
+            "(clime-run-batch argv-probe)\n"
+            ";;; argv-probe.el ends here\n")))
+
+(defun clime-test--probe-report (output)
+  "Return OUTPUT without its locale-dependent \" lcs=\" suffix."
+  (replace-regexp-in-string " lcs=.*\\'" "" output))
+
+(ert-deftest clime-test-integration/launcher-utf8-text-under-c-locale ()
+  "A generated launcher under LC_ALL=C gives text args their characters.
+The same argv octets under a verified UTF-8 locale are the reference; an
+ASCII control, a shell-escaped spelling and a file argument named by the
+same octets cover preservation."
+  (clime-test-with-temp-dir
+   (let* ((app-file (expand-file-name "argv-probe.el"))
+          (octets (encode-coding-string "café — 🐕" 'utf-8-unix))
+          (c-env '(("LC_ALL" . "C") ("LANG" . "C")))
+          (utf8-env '(("LC_ALL" . "C.UTF-8") ("LANG" . "C.UTF-8")))
+          (expected "mb=t len=8 up=(67 65 70 201 32 8212 32 128021)"))
+     (clime-test--write-argv-probe app-file)
+     (should (= 0 (car (clime-test--run-script clime-test--clime-make
+                                               (list "init" app-file)))))
+     (let ((utf8 (clime-test--run-script app-file (list "show" octets) utf8-env)))
+       (should (= 0 (car utf8)))
+       (skip-unless (string-match-p " lcs=utf-8" (cdr utf8)))
+       (should (equal expected (clime-test--probe-report (cdr utf8)))))
+     (let ((c (clime-test--run-script app-file (list "show" octets) c-env)))
+       (should (= 0 (car c)))
+       (should (string-match-p " lcs=nil\\'" (cdr c)))
+       (should (equal expected (clime-test--probe-report (cdr c)))))
+     (should (equal "mb=nil len=4 up=(67 65 70 69)"
+                    (clime-test--probe-report
+                     (cdr (clime-test--run-script app-file '("show" "cafe") c-env)))))
+     (let* ((process-environment (append '("LC_ALL=C" "LANG=C") process-environment))
+            (escaped (with-output-to-string
+                       (call-process
+                        "/bin/sh" nil standard-output nil "-c"
+                        (concat "exec \"$0\" show \"$(printf '"
+                                "caf\\303\\251 \\342\\200\\224 \\360\\237\\220\\225"
+                                "')\"")
+                        app-file))))
+       (should (equal expected (clime-test--probe-report (string-trim escaped)))))
+     (let ((file (concat (encode-coding-string
+                          (file-name-as-directory default-directory) 'utf-8-unix)
+                         octets)))
+       (write-region "" nil file)
+       (dolist (env (list c-env utf8-env))
+         (should (equal "exists=t"
+                        (cdr (clime-test--run-script app-file (list "exists" file)
+                                                     env)))))))))
 
 (provide 'clime-integration-tests)
 ;;; clime-integration-tests.el ends here

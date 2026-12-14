@@ -40,7 +40,10 @@ A valid type plist has a function at :parse and a string at :describe."
 (defun clime-register-type (name constructor)
   "Register CONSTRUCTOR under NAME in the type registry.
 CONSTRUCTOR is a function that accepts the cdr of a type spec
-and returns a type plist (:parse FN :describe STR [:choices LIST]).
+and returns a type plist (:parse FN :describe STR [:choices LIST]
+[:argv-encoding opaque]).  Launcher argv values of the type are read as
+UTF-8 text before FN unless :argv-encoding is `opaque'; see
+`clime-type-parse'.
 Signals error if NAME is not a symbol or CONSTRUCTOR is not a function."
   (unless (symbolp name)
     (signal 'clime-type-error
@@ -77,13 +80,48 @@ or a list (HEAD . ARGS) where HEAD is a registered type name."
     (signal 'clime-type-error
             (list (format "Invalid type spec: %S" spec))))))
 
+;;; ─── Argv Text ──────────────────────────────────────────────────────────
+
+(defvar clime-type--argv-text nil
+  "Non-nil while a `clime-run-batch' argv value is being parsed.
+Under a C locale Emacs receives launcher argv as unibyte octets;
+`clime-type-parse' then reads them as UTF-8 text for text types.")
+
+(defun clime-type--decode-argv-text (value)
+  "Return argv VALUE as text, decoding non-ASCII unibyte octets as UTF-8.
+ASCII and multibyte VALUE are returned unchanged.  Octets that are not
+strict UTF-8, including code points beyond U+10FFFF, signal an error
+instead of reading as Latin-1 or passing through as raw bytes."
+  (if (or (not (stringp value))
+          (multibyte-string-p value)
+          (not (string-match-p "[^\0-\177]" value)))
+      value
+    (let ((text (decode-coding-string value 'utf-8-unix t)))
+      (unless (and (cl-every (lambda (char) (<= char (max-char t))) text)
+                   (string= value (encode-coding-string text 'utf-8-unix t)))
+        (error "Invalid UTF-8 text"))
+      text)))
+
+(defun clime-type-parse (resolved value)
+  "Parse VALUE with RESOLVED type plist.
+While `clime-type--argv-text' is non-nil VALUE is launcher argv, decoded
+as UTF-8 text first unless RESOLVED's :argv-encoding is `opaque' (paths
+and bytes) or `per-branch' (a composite whose branches decide)."
+  (funcall (plist-get resolved :parse)
+           (if (and clime-type--argv-text
+                    (not (memq (plist-get resolved :argv-encoding)
+                               '(opaque per-branch))))
+               (clime-type--decode-argv-text value)
+             value)))
+
 ;;; ─── Definition Macro ──────────────────────────────────────────────────
 
 (defmacro clime-deftype (name arglist docstring &rest body)
   "Define and register a type constructor NAME.
 ARGLIST receives the cdr of the type spec (e.g., for `(integer 1 100)',
 ARGLIST gets `(1 100)').  BODY must return a type plist
-\(:parse FN :describe STR [:choices LIST]).  DOCSTRING documents the type.
+\(:parse FN :describe STR [:choices LIST] [:argv-encoding opaque]), as
+for `clime-register-type'.  DOCSTRING documents the type.
 
 Example:
   (clime-deftype port ()
@@ -184,7 +222,8 @@ When MUST-EXIST is non-nil, validates that the path is an existing regular file.
                      (unless (file-regular-p expanded)
                        (error "File does not exist: %s" expanded)))
                    expanded))
-        :describe (if must-exist "file existing" "file")))
+        :describe (if must-exist "file existing" "file")
+        :argv-encoding 'opaque))
 
 (clime-deftype directory (&key must-exist)
   "Directory path type, optionally requiring existence.
@@ -195,7 +234,8 @@ When MUST-EXIST is non-nil, validates that the path is an existing directory."
                      (unless (file-directory-p expanded)
                        (error "Directory does not exist: %s" expanded)))
                    expanded))
-        :describe (if must-exist "directory existing" "directory")))
+        :describe (if must-exist "directory existing" "directory")
+        :argv-encoding 'opaque))
 
 (clime-register-type 'dir #'clime-type--directory)
 
@@ -208,7 +248,8 @@ When MUST-EXIST is non-nil, validates that the path exists."
                      (unless (file-exists-p expanded)
                        (error "Path does not exist: %s" expanded)))
                    expanded))
-        :describe (if must-exist "path existing" "path")))
+        :describe (if must-exist "path existing" "path")
+        :argv-encoding 'opaque))
 
 ;;; ─── Composite Types ────────────────────────────────────────────────────
 
@@ -247,14 +288,14 @@ TYPE-SPECS are type specs passed to `clime-resolve-type'.
                      (let ((errors nil))
                        (dolist (rt resolved)
                          (condition-case err
-                             (throw 'choice-match
-                                    (funcall (plist-get rt :parse) value))
+                             (throw 'choice-match (clime-type-parse rt value))
                            (error (push (error-message-string err) errors))))
                        (error "No matching type for \"%s\" (tried: %s)"
                               value
                               (mapconcat #'identity (nreverse errors) "; ")))))
           :describe (mapconcat (lambda (rt) (plist-get rt :describe))
                                resolved "|")
+          :argv-encoding 'per-branch
           :choices (cl-loop for rt in resolved
                             when (plist-get rt :choices)
                             append (plist-get rt :choices)))))
